@@ -163,9 +163,15 @@ def main():
 
     print("\n--- 断开后回落为 False ---")
     maya_fake.close()
-    win._kick_ping("maya")
-    # 端口关闭后 connect 会被拒，但要等线程池里那次跑完 → 给足超时
-    back = wait_until(lambda: win._bridge_ok.get("maya") is False, timeout=15)
+
+    def maya_offline():
+        if win._bridge_ok.get("maya") is False:
+            return True
+        # 连续两次连接被拒绝才进入离线，探测在已有请求结束后继续。
+        win._kick_ping("maya")
+        return False
+
+    back = wait_until(maya_offline, timeout=15)
     check("服务端关掉后 maya 回落为未连接", back)
     check("另一个 DCC 不受影响（max 仍为 True）",
           win._bridge_ok.get("max") is True)

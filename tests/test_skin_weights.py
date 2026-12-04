@@ -158,7 +158,6 @@ class FakeMaya:
         self.topology = [0, 1, 2]
         self.influence_names = ["|j0", "|j1", "|j2"]
         self.uuid_nodes = {'uuid-|body|bodyShape': '|body|bodyShape'}
-        self.hammer_calls = []
         self.percent_calls = []
         self.undo_chunks = []
 
@@ -194,15 +193,12 @@ class FakeMaya:
                 scene.selection = list(items)
             def skinPercent(self, skin, component, **kw):
                 assert skin == 'skin'
-                assert kw['normalize'] is False
-                assert not any(scene.settings.values()), '写入期间未关闭锁定/自动约束'
-                vertex = int(component.rsplit('[', 1)[1][:-1])
+                assert kw == dict(pruneWeights=0, normalize=False) and component.endswith(".vtx[*]")
                 scene.percent_calls.append((component, kw))
-                scene.writes += 1
-                for name, value in kw['transformValue']:
-                    scene.rows[vertex][scene.influence_names.index(name)] = value
-                    if scene.fail_write == scene.writes:
-                        raise RuntimeError('simulated partial write')
+                scene.rows[:] = [[max(0., w) for w in row] for row in scene.rows]
+            def skinCluster(self, skin, **kw):
+                assert skin == "skin" and kw == dict(edit=True, forceNormalizeWeights=True)
+                scene.rows[:] = [[w / sum(row) for w in row] if sum(row) else row for row in scene.rows]
             def undoInfo(self, **kw):
                 scene.undo_chunks.append(kw)
         class Dag:
@@ -248,19 +244,8 @@ class FakeMaya:
         om.MIntArray = om.MDoubleArray = list
         oma.MFnSkinCluster = SkinFn
         maya.cmds, maya.api = cmds, api
-        mel = types.ModuleType('maya.mel')
-        def hammer(command):
-            import re
-            assert command == 'weightHammerVerts;'
-            scene.hammer_calls.append(list(scene.selection))
-            for component in scene.selection:
-                match = re.search(r'\.vtx\[(\d+)(?::(\d+))?\]', component)
-                for vertex in range(int(match[1]), int(match[2] or match[1]) + 1):
-                    scene.rows[vertex] = [.5, .5, 0.]
-        mel.eval = hammer
-        maya.mel = mel
         api.OpenMaya, api.OpenMayaAnim = om, oma
-        sys.modules.update({"maya": maya, "maya.cmds": cmds, "maya.mel": mel, "maya.api": api,
+        sys.modules.update({"maya": maya, "maya.cmds": cmds, "maya.api": api,
                             "maya.api.OpenMaya": om, "maya.api.OpenMayaAnim": oma})
         return self
 
@@ -281,14 +266,12 @@ class Client:
 
 class IntegrationTests(unittest.TestCase):
     def setUp(self):
-        self.saved = {n: sys.modules.get(n) for n in ("maya", "maya.cmds", "maya.mel", "maya.api",
+        self.saved = {n: sys.modules.get(n) for n in ("maya", "maya.cmds", "maya.api",
                       "maya.api.OpenMaya", "maya.api.OpenMayaAnim")}
         self.scene = FakeMaya().install()
         action._JOBS.clear()
-        action._ISSUE_JOBS.clear()
     def tearDown(self):
         action._JOBS.clear()
-        action._ISSUE_JOBS.clear()
         for name, module in self.saved.items():
             if module is None: sys.modules.pop(name, None)
             else: sys.modules[name] = module
@@ -405,154 +388,6 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(self.scene.rows[1:], untouched)
         self.assertEqual(self.scene.settings, old_settings)
         self.assertEqual(self.scene.locks, old_locks)
-
-    def test_problem_selection_retains_every_id_not_just_log_examples(self):
-        from unittest.mock import patch
-        self.scene = FakeMaya([[0, 0, 0]] * 30 + [[1, 0, 0], [-.1, .5, .6]]).install()
-        with patch('ui.skin_weights.BLOCK_VALUES', 15):
-            checked = run_operation(Client(), 'check')['data']
-        token = checked['issue_token']
-        self.assertEqual(len(checked['reports'][0]['issue_examples']), 12)
-        self.assertFalse(action._JOBS)
-        client = Client()
-        self.scene.selection = ['|unrelated']
-        selected = run_operation(client, 'select_issues', issue_token=token)
-        self.assertTrue(selected['ok'], selected)
-        self.assertEqual(selected['data']['count'], 31)
-        self.assertEqual(self.scene.selection, ['|body|bodyShape.vtx[0:29]', '|body|bodyShape.vtx[31]'])
-        self.assertEqual(len(client.calls), 1)
-        self.assertFalse(self.scene.hammer_calls)
-        self.assertEqual(self.scene.writes, 0)
-
-    def test_negative_weights_use_equal_redistribution_and_no_hammer(self):
-        rows = [[-.000002, .95, .050002], [-.4, .1, 1.3], [-.2, 1.2, 0],
-                [.5, .5, 0], [-.01, .51, .5]]
-        self.scene = FakeMaya(rows).install()
-        settings, locks = self.scene.settings.copy(), self.scene.locks.copy()
-        token = run_operation(Client(), 'check')['data']['issue_token']
-        self.scene.selection = ['|unrelated']
-        self.scene.read_calls.clear()
-        result = run_operation(Client(), 'fix_negative', issue_token=token)
-        data = result['data']
-        self.assertEqual((data['attempted'], data['count'], data['remaining']), (4, 4, 0))
-        self.assertFalse(self.scene.hammer_calls)
-        self.assertEqual(len(self.scene.percent_calls), 4)
-        self.assertEqual(self.scene.read_calls, [[0, 1, 2, 4]])
-        self.assertEqual(self.scene.selection, ['|unrelated'])
-        self.assertEqual(self.scene.settings, settings)
-        self.assertEqual(self.scene.locks, locks)
-        np.testing.assert_allclose(self.scene.rows[:3], [[0, .949999, .050001], [0, 0, 1], [0, 1, 0]], atol=1e-15)
-        for before, after in zip(rows, self.scene.rows):
-            self.assertAlmostEqual(math.fsum(before), math.fsum(after), places=15)
-            self.assertTrue(all(w >= 0 for w in after))
-            self.assertTrue(all(w == 0 for old, w in zip(before, after) if old == 0))
-        self.assertEqual(self.scene.rows[3], rows[3])
-        self.assertNotIn(token, action._ISSUE_JOBS)
-        self.assertTrue(any('修复 4 个' in text for _, text in format_log_messages(result)))
-
-    def test_negative_skips_other_issues_then_separate_hammer_repairs_them(self):
-        self.scene = FakeMaya([[-.01, .51, .5], [0, 0, 0], [float('nan'), 0, 1],
-                               [float('inf'), 0, 1], [-.5, .1, 0], [-1, 1, 0]]).install()
-        token = run_operation(Client(), 'check')['data']['issue_token']
-        result = run_operation(Client(), 'fix_negative', issue_token=token)
-        data = result['data']
-        self.assertEqual((data['attempted'], data['count'], data['remaining']), (1, 1, 5))
-        self.assertFalse(self.scene.hammer_calls)
-        self.assertEqual(self.scene.selection, ['|body'])
-        self.assertTrue(math.isnan(self.scene.rows[2][0]))
-        self.assertTrue(math.isinf(self.scene.rows[3][0]))
-        self.assertEqual(self.scene.rows[1], [0, 0, 0])
-        self.assertTrue(any('可重新检测后使用锤式修复' in text for _, text in format_log_messages(result)))
-        token = run_operation(Client(), 'check')['data']['issue_token']
-        result = run_operation(Client(), 'hammer_issues', issue_token=token)
-        self.assertEqual(result['data']['count'], 5)
-        self.assertEqual(self.scene.hammer_calls, [['|body|bodyShape.vtx[1:5]']])
-
-    def test_redistribution_numeric_invariants_and_no_magnitude_threshold(self):
-        rng = np.random.default_rng(34)
-        for size in (2, 3, 20, 163):
-            for _ in range(100):
-                positives = rng.random(size)
-                positives /= positives.sum()
-                values = [-float(rng.uniform(1e-10, .9))] + positives.tolist() + [0.]
-                fixed = action._redistribute_negative(values)
-                self.assertIsNotNone(fixed, values)
-                self.assertGreaterEqual(min(fixed), 0.)
-                self.assertEqual(fixed[-1], 0.)
-                self.assertAlmostEqual(math.fsum(fixed), math.fsum(values), places=15)
-                decrements = [a-b for a,b in zip(values, fixed) if b > 0]
-                self.assertLess(max(decrements)-min(decrements), 2e-15)
-        for values in ([0, 0], [float('nan'), 1], [float('inf'), 1], [-1, .1], [-1, 1], [-1, 0]):
-            self.assertIsNone(action._redistribute_negative(values))
-        fixed = action._redistribute_negative([-1e16, 1e16, 1.])
-        self.assertEqual(fixed, [0., 1., 0.])
-
-    def test_redistribution_failure_preserves_settings_and_reports_partial_result(self):
-        self.scene = FakeMaya([[-.01, .51, .5], [-.1, .8, .3]]).install()
-        settings, locks = self.scene.settings.copy(), self.scene.locks.copy()
-        token = run_operation(Client(), 'check')['data']['issue_token']
-        self.scene.fail_write = 2
-        result = run_operation(Client(), 'fix_negative', issue_token=token)
-        data = result['data']
-        self.assertEqual((data['attempted'], data['count'], data['unverified']), (2, 1, 1))
-        self.assertIn('部分修改', data['errors'][0]['error'])
-        self.assertEqual(self.scene.settings, settings)
-        self.assertEqual(self.scene.locks, locks)
-        self.assertTrue(self.scene.undo_chunks[-1]['closeChunk'])
-        self.assertNotIn(token, action._ISSUE_JOBS)
-
-    def test_hammer_repairs_cached_problems_only_and_preserves_selection(self):
-        self.scene = FakeMaya([[-.1, .5, .6], [.1, .2, .7], [0, 0, 0],
-                               [float('nan'), 0, 1], [float('inf'), 0, 1]]).install()
-        token = run_operation(Client(), 'check')['data']['issue_token']
-        self.scene.rows[0] = [.9, .1, 0]  # 已手工修复，不再锤。
-        self.scene.selection = ['|unrelated']
-        original = copy.deepcopy(self.scene.rows[:2])
-        result = run_operation(Client(), 'hammer_issues', issue_token=token)
-        self.assertTrue(result['ok'], result)
-        data = result['data']
-        self.assertEqual((data['attempted'], data['count'], data['remaining']), (3, 3, 0))
-        self.assertEqual(self.scene.rows[:2], original)
-        self.assertEqual(self.scene.selection, ['|unrelated'])
-        self.assertEqual(self.scene.hammer_calls, [['|body|bodyShape.vtx[2:4]']])
-        self.assertEqual(len(self.scene.undo_chunks), 2)
-        self.assertTrue(self.scene.undo_chunks[-1]['closeChunk'])
-        self.assertNotIn(token, action._ISSUE_JOBS)
-        self.assertTrue(any('修复 3 个' in message for _, message in format_log_messages(result)))
-
-    def test_problem_targets_reject_topology_changes_deletion_and_expiry(self):
-        for mutation in ('topology', 'deleted', 'expired'):
-            self.scene = FakeMaya().install()
-            token = run_operation(Client(), 'check')['data']['issue_token']
-            if mutation == 'topology':
-                self.scene.topology.reverse()
-            elif mutation == 'deleted':
-                self.scene.uuid_nodes.clear()
-            else:
-                action._ISSUE_JOBS[token]['created'] -= 1801
-            self.scene.selection = ['|unrelated']
-            response = run_operation(Client(), 'hammer_issues', issue_token=token)
-            self.assertTrue(not response['ok'] or response['data']['errors'], response)
-            self.assertFalse(self.scene.hammer_calls)
-            self.assertEqual(self.scene.selection, ['|unrelated'])
-
-    def test_hammer_reports_unresolved_vertices_and_closes_chunk_after_failure(self):
-        from unittest.mock import patch
-        for fail in (False, True):
-            self.scene = FakeMaya().install()
-            token = run_operation(Client(), 'check')['data']['issue_token']
-            with patch('maya.mel.eval', side_effect=RuntimeError('native hammer error') if fail else None):
-                response = run_operation(Client(), 'hammer_issues', issue_token=token)
-            data = response['data']
-            self.assertEqual(data['count'], 0)
-            self.assertEqual(data['attempted'], 1)
-            if fail:
-                self.assertIn('部分修改', data['errors'][0]['error'])
-            else:
-                self.assertEqual(data['remaining'], 1)
-                self.assertTrue(any('仍异常 1 个' in text for _, text in format_log_messages(response)))
-            self.assertTrue(self.scene.undo_chunks[-1]['closeChunk'])
-            self.assertNotIn(token, action._ISSUE_JOBS)
 
     def test_snapshot_overwrites_changed_weights_without_topology_comparison(self):
         for change in (lambda: self.scene.rows[0].__setitem__(0, .51),
@@ -675,16 +510,8 @@ class IntegrationTests(unittest.TestCase):
         client = Client()
         widget = info.load_factory()(client, Log())
         widget.show()
-        self.assertFalse(widget.select_issues_btn.isEnabled())
-        self.assertFalse(widget.hammer_issues_btn.isEnabled())
-        self.assertFalse(widget.fix_negative_btn.isEnabled())
-        group = widget.fix_negative_btn.parentWidget()
-        self.assertIsInstance(group, QtWidgets.QGroupBox)
-        self.assertIs(widget.select_issues_btn.parentWidget(), group)
-        self.assertIs(widget.hammer_issues_btn.parentWidget(), group)
-        self.assertIsNot(widget.check_btn.parentWidget(), group)
-        self.assertEqual([group.layout().itemAt(i).widget().text() for i in range(3)],
-                         ['选中问题顶点', '修复负权重顶点', '锤式修复问题顶点'])
+        self.assertEqual(widget.layout().count(), 4)
+        self.assertEqual(widget.layout().indexOf(widget.copy_weights_btn.parentWidget()), 1)
         self.assertEqual(widget.max_inf_sbox.value(), 4)
         widget.max_inf_sbox.setValue(2)
         def click(button):
@@ -698,18 +525,14 @@ class IntegrationTests(unittest.TestCase):
             self.assertTrue(widget.check_btn.isEnabled())
         click(widget.check_btn)
         self.assertEqual(widget.inf_lab.text(), "3（异常 1）")
-        self.assertTrue(widget.select_issues_btn.isEnabled())
-        self.assertTrue(widget.hammer_issues_btn.isEnabled())
-        self.scene.selection = ['|unrelated']
-        click(widget.select_issues_btn)
-        self.assertEqual(self.scene.selection, ['|body|bodyShape.vtx[2]'])
-        self.assertEqual(widget.inf_lab.text(), "3（异常 1）")
+        self.assertEqual(client.calls[0][1]["op"], "clean_snapshot")
+        self.assertEqual(len(self.scene.percent_calls), 1)
+        self.assertTrue(any("已清理负权重并强制归一化" in msg for msg in log_messages))
         self.scene.selection = ['|body']
         click(widget.select_btn)
         self.scene.selection = ["|body"]
         widget.mode_cbox.setCurrentIndex(1)
         click(widget.fix_btn)
-        self.assertFalse(widget.hammer_issues_btn.isEnabled())
         self.assertEqual(self.scene.rows[0], [.6, .4, 0.])
         self.assertEqual(widget.inf_lab.text(), "2（异常 1）")
         self.assertTrue(any("检测完成：处理 1 个模型" in message for message in log_messages))
@@ -723,22 +546,6 @@ class IntegrationTests(unittest.TestCase):
         self.assertFalse(any("max_influences" in message or "timings_seconds" in message for message in log_messages))
         self.assertTrue(all(name == "MainThread" for name in log_threads))
         self.assertTrue(all(thread != "MainThread" for _, _, thread in client.calls))
-        self.scene.selection = ['|body']
-        click(widget.check_btn)
-        click(widget.hammer_issues_btn)
-        self.assertEqual(widget.inf_lab.text(), '需重新检测')
-        self.assertFalse(widget.select_issues_btn.isEnabled())
-        self.assertEqual(self.scene.rows[2], [.5, .5, 0.])
-        self.scene = FakeMaya([[-.000002, .95, .050002], [.5, .5, 0], [0, 0, 0]]).install()
-        click(widget.check_btn)
-        self.assertTrue(widget.fix_negative_btn.isEnabled())
-        click(widget.fix_negative_btn)
-        self.assertFalse(widget.fix_negative_btn.isEnabled())
-        self.assertFalse(widget.hammer_issues_btn.isEnabled())
-        self.assertFalse(self.scene.hammer_calls)
-        np.testing.assert_allclose(self.scene.rows[0], [0, .949999, .050001], atol=1e-15)
-        self.assertEqual(self.scene.rows[2], [0, 0, 0])
-        self.assertEqual(client.calls[-1][1]['op'], 'fix_negative')
         self.assertFalse(any(b.toolTip() for b in widget.findChildren(QtWidgets.QPushButton)))
         widget.close()
         widget.deleteLater()

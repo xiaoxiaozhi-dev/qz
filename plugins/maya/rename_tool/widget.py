@@ -5,7 +5,7 @@
 「选中 / 含层级」是整张卡的范围开关，所有操作共用。
 """
 
-from PySide6 import QtCore, QtGui, QtWidgets
+from PySide6 import QtCore, QtWidgets
 from ui.plugin_widget import BasePluginWidget
 
 

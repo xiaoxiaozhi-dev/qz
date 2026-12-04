@@ -5,6 +5,9 @@ import uuid
 from blender_actions._skin_weight_ops import run
 
 
+_CLIPBOARD_OPERATIONS = ("clipboard_copy", "clipboard_map", "clipboard_apply")
+
+
 def skin_weights(op, token, operation=None, **params):
     import bpy
 
@@ -33,7 +36,12 @@ def skin_weights(op, token, operation=None, **params):
         if manager is not None and manager.is_interface_locked:
             return 0.05
         try:
-            response = dict(state="done", data=run(operation, scene=scene, **params))
+            run_operation = run
+            if operation in _CLIPBOARD_OPERATIONS:
+                from blender_actions import _skin_weight_clipboard
+
+                run_operation = _skin_weight_clipboard.run
+            response = dict(state="done", data=run_operation(operation, scene=scene, **params))
         except Exception as exc:
             response = dict(state="failed", error=str(exc))
         jobs[token] = (time.monotonic(), response)

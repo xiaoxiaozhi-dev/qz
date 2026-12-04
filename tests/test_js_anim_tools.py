@@ -418,7 +418,10 @@ class WidgetTests(unittest.TestCase):
             self.assertEqual(widget.file_list.count(), 2)
             widget.search_edit.setFocus()
             widget.search_edit.setText("走路")
-            QtTest.QTest.qWait(200)
+            deadline = time.monotonic() + 2
+            while widget.file_list.count() != 1 and time.monotonic() < deadline:
+                self.app.processEvents()
+                time.sleep(.01)
             self.assertEqual(widget.file_list.count(), 1)
             QtTest.QTest.mouseClick(widget.import_button, QtCore.Qt.LeftButton)
             self.assertTrue(widget._busy)

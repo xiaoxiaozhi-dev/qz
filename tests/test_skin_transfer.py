@@ -136,6 +136,8 @@ class FakeMax:
             self.current_modifier = skin
         self.modPanel = types.SimpleNamespace(setCurrentObject=set_current,
                                              getCurrentObject=lambda: self.current_modifier)
+    @property
+    def geometry(self): return [node for node in self.objects if node.vertices]
     def classOf(self, modifier): return type(modifier)
     def getNumVerts(self, node): return node.vertices
     def select(self, node):
@@ -204,9 +206,51 @@ class TransferTests(unittest.TestCase):
             if module is None: sys.modules.pop(name, None)
             else: sys.modules[name] = module
 
+    def test_scene_index_restores_max_python2_gc_state(self):
+        for version, initially_enabled, fail_geometry in ((2, True, False), (2, True, True),
+                                                          (2, False, False), (3, True, False)):
+            with self.subTest(version=version, initially_enabled=initially_enabled,
+                              fail_geometry=fail_geometry):
+                gc_state = [initially_enabled]
+                scene = self.max
+
+                class Runtime:
+                    @property
+                    def objects(self):
+                        self.assert_gc_state()
+                        return scene.objects
+
+                    @property
+                    def geometry(self):
+                        self.assert_gc_state()
+                        if fail_geometry:
+                            raise RuntimeError("geometry lookup failed")
+                        return [scene.model]
+
+                    def assert_gc_state(self):
+                        if gc_state[0] != (version != 2 and initially_enabled):
+                            raise AssertionError("unexpected GC state during scene index")
+
+                with patch.object(max_action.sys, "version_info", (version, 7)), \
+                     patch.object(max_action, "gc", wraps=max_action.gc) as gc:
+                    gc.isenabled.side_effect = lambda: gc_state[0]
+                    gc.disable.side_effect = lambda: gc_state.__setitem__(0, False)
+                    gc.enable.side_effect = lambda: gc_state.__setitem__(0, True)
+                    if fail_geometry:
+                        with self.assertRaisesRegex(RuntimeError, "geometry lookup failed"):
+                            max_action._scene_names(Runtime())
+                    else:
+                        nodes, models = max_action._scene_names(Runtime())
+                        self.assertEqual(nodes.find(scene.left.name), [scene.left])
+                        self.assertEqual(models.find(scene.model.name), [scene.model])
+                    self.assertEqual(gc_state[0], initially_enabled)
+                    self.assertEqual(gc.disable.call_count, int(version == 2 and initially_enabled))
+                    self.assertEqual(gc.enable.call_count, gc.disable.call_count)
+
     def test_full_transfer_decodes_names_adds_scene_bone_and_preserves_all_weights_and_dq(self):
         original = copy.deepcopy(self.maya.rows)
-        response = run_transfer(self.maya_client, self.max_client, 1)
+        self.max.model.modifiers[0].bone_limit = 1
+        response = run_transfer(self.maya_client, self.max_client)
         self.assertTrue(response["ok"], response)
         self.assertEqual(response["data"]["count"], 1)
         self.assertEqual(response["data"]["vertices"], 2)
@@ -215,7 +259,7 @@ class TransferTests(unittest.TestCase):
         # Right already occupies Max ID 1; newly added Left becomes ID 2.
         self.assertEqual(skin.weights, [{2: .5, 1: .5}, {2: .3, 1: .7}])
         self.assertEqual(skin.dq, self.dq)
-        self.assertEqual(skin.bone_limit, 1)  # Does not prune sender data first.
+        self.assertEqual(skin.bone_limit, 2)  # Keep both source influences after evaluation.
         self.assertEqual(self.max.adds, [("Left Arm", 1)])
         self.assertEqual(self.max.selection, [self.max.model])
         self.assertEqual(self.maya.rows, original)
@@ -226,14 +270,14 @@ class TransferTests(unittest.TestCase):
 
     def test_new_skin_created_when_scene_bones_exist(self):
         self.max.model.modifiers = []
-        data = run_transfer(self.maya_client, self.max_client, 6)["data"]
+        data = run_transfer(self.maya_client, self.max_client)["data"]
         self.assertEqual(data["count"], 1, data)
         self.assertEqual(self.max.created, 1)
         skin = self.max.model.modifiers[0]
         self.assertEqual([bone.name for bone in skin.bones], ["Left Arm", "Right Arm"])
         self.assertEqual(self.max.adds, [("Left Arm", 0), ("Right Arm", 1)])
         self.assertEqual(skin.dq, self.dq)
-        self.assertEqual(skin.bone_limit, 6)
+        self.assertEqual(skin.bone_limit, 20)
 
     def test_send_closes_weight_tool_and_table_before_adding_or_writing(self):
         skin = self.max.model.modifiers[0]
@@ -319,7 +363,7 @@ class TransferTests(unittest.TestCase):
             self.max = FakeMax(with_skin=not fresh)
             sys.modules["pymxs"].runtime = self.max
             with patch.object(max_action, "_BULK_MIN_VERTICES", 0):
-                data = run_transfer(self.maya_client, self.max_client, 1)["data"]
+                data = run_transfer(self.maya_client, self.max_client)["data"]
             self.assertEqual(data["count"], 1, data)
             self.assertEqual(data["reports"][0]["write_mode"], "bone_groups")
             self.assertEqual(self.max.writes, 0)
@@ -328,7 +372,7 @@ class TransferTests(unittest.TestCase):
             expected = [{1: .5, 2: .5}, {1: .3, 2: .7}] if fresh else [{2: .5, 1: .5}, {2: .3, 1: .7}]
             self.assertEqual(skin.weights, expected)
             self.assertEqual(skin.dq, self.dq)
-            self.assertEqual(skin.bone_limit, 1)
+            self.assertEqual(skin.bone_limit, 20)
 
     def test_initialization_failure_restores_selection_without_retry(self):
         skin = self.max.model.modifiers[0]
@@ -348,7 +392,7 @@ class TransferTests(unittest.TestCase):
         self.max.model.modifiers = []
         self.maya.rows = [[1., 0., 0.], [0., 1., 0.]]
         with patch.object(max_action, "_BULK_MIN_VERTICES", 0):
-            data = run_transfer(self.maya_client, self.max_client, 1)["data"]
+            data = run_transfer(self.maya_client, self.max_client)["data"]
         self.assertEqual(data["count"], 1, data)
         self.assertEqual(data["reports"][0]["write_mode"], "bone_groups")
         rows = self.max.model.modifiers[0].weights
@@ -692,7 +736,7 @@ class TransferTests(unittest.TestCase):
         self.assertIsNone(widget._task)
         self.assertTrue(widget.send_btn.isEnabled())
         self.assertEqual(widget.inf_lab.text(), "4")
-        self.assertEqual(self.max.model.modifiers[0].bone_limit, 7)
+        self.assertEqual(self.max.model.modifiers[0].bone_limit, 20)
         self.assertTrue(any("发送到 Max 完成" in text for text in logs))
         self.assertTrue(any("总耗时" in text for text in logs))
         self.assertFalse(any("分阶段" in text or "NumPy处理" in text for text in logs))

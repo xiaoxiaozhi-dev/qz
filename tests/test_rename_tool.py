@@ -249,7 +249,7 @@ check("manifest 能扫到", info is not None)
 check("显示名", info is not None and info.name == "批量重命名",
       info.name if info else "")
 
-from PySide6 import QtWidgets
+from PySide6 import QtCore, QtWidgets
 from ui.app_style import apply_application_style
 
 app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])   # ★ 必须持有
@@ -328,7 +328,10 @@ w.resize(288, 100)
 w.adjustSize()
 check("卡片有最小高度", w.sizeHint().height() >= 200, w.sizeHint().height())
 
-del w
+# 按钮信号持有引用卡片的回调，在 QApplication 退出前销毁窗口。
+w.close()
+w.deleteLater()
+app.sendPostedEvents(None, QtCore.QEvent.DeferredDelete)
 app.processEvents()
 
 print("\n通过 %d / %d" % (len(PASS), len(PASS) + len(FAIL)))

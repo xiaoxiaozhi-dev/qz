@@ -1,6 +1,6 @@
 # 添加 Maya 插件操作手册
 
-Blender 5.2 LTS 示例见 `plugins/blender/read_selection/`。它沿用同一份 manifest 和 `create_widget(client, log, parent=None)` 工厂签名，清单的 `dcc` 使用 `blender`。宿主动作放在 `blender_actions/`，在模块中用 `ACTIONS` 字典登记动作名和函数，由 Blender 主线程定时器执行。Reload Plug 重新扫描该目录的公开 Python 模块。示例卡片把请求交给 Qt 线程池，再在 UI 线程用 `BasePluginWidget.log_result` 写日志。连接步骤见 [桥接连接与断开](bridge-connections.md)。
+Blender 5.2 LTS 示例见 `plugins/blender/rename_tool/`。它沿用同一份 manifest 和 `create_widget(client, log, parent=None)` 工厂签名，清单的 `dcc` 使用 `blender`。宿主动作放在 `blender_actions/`，在模块中用 `ACTIONS` 字典登记动作名和函数，由 Blender 主线程定时器执行。Reload Plug 重新扫描该目录的公开 Python 模块。示例卡片把请求交给 Qt 线程池，再在 UI 线程用 `BasePluginWidget.log_result` 写日志。连接步骤见 [桥接连接与断开](bridge-connections.md)。
 
 > **本文档写给 Agent 看**：拿到一个「把某个 Maya 脚本/功能加进中台插件库」的任务时，
 > 照本文档走即可，不需要重新探索代码库。
@@ -45,8 +45,8 @@ tests/test_app_2.py + tests/test_plugin_tree.py   ← 修改：两处计数断�
 
 | 顺序 | 文件 | 读它为了什么 |
 |---|---|---|
-| 1 | `plugins/maya/bone_mirror/widget.py` + `maya_actions/bone_mirror.py` | **主要参考**。复杂卡片（多操作共用范围开关、结果进日志）的标准写法 |
-| 2 | `plugins/maya/create_box/widget.py` + `maya_actions/create_box.py` | 最简参考，认识最小可用结构 |
+| 1 | `plugins/maya/rename_tool/widget.py` + `maya_actions/rename_tool.py` | 批量重命名卡片的参数、动作派发和结果日志 |
+| 2 | `plugins/maya/ping/widget.py` + `maya_actions/ping.py` | 简单卡片工厂和桥接动作 |
 | 3 | `ui/plugin_widget.py` | `BasePluginWidget.log_run(action, **params)` —— 调 action + 写日志的统一出口，卡片里**不要自己** `client.call` 后手写日志 |
 | 4 | `maya_bridge/__init__.py` | `@register_action("name")` 的注册机制 |
 | 5 | `ui/plugin_loader.py` | manifest 怎么被扫描、`load_factory()` 怎么被调（只扫 `plugins/<dcc>/<id>/`） |
@@ -89,7 +89,7 @@ UI 部分用 PySide6 重写成卡片，**不要原样嵌套原脚本的 UI 代�
   用户明确要求的例外（2026-11-09）：Max 顶点颜色的纯色预设按钮不显示数字文字，RGB 数值使用 tooltip；「应用缩放」按钮也使用 tooltip 显示原按钮下方说明「1.00 保持原值；每次点击按当前颜色乘倍率。」。其余业务按钮继续遵守本条。
 - **卡片宽度不限制**：画布卡片会随内容自适应（QGraphicsProxyWidget 按 sizeHint 撑开），
   排版以清晰为先，不需要迁就 320px，也不用写宽度相关测试。
-- 结果**进日志面板**，不要在卡片里弹窗/弹结果区（bone_mirror 模式）。
+- 操作结果统一写入日志面板。
 - 测试脚本简单直接，不过度抽象。
 
 ---

@@ -121,23 +121,6 @@ class PluginTree(QtWidgets.QTreeWidget):
             return ("cat", data[1], data[2])
         return None
 
-    @staticmethod
-    def _item_dcc(item):
-        """从 item 的 UserRole 里取出 dcc。
-
-        ⚠️ 存的是 ("group", dcc) 二元组，**dcc 在下标 1**。
-           之前我写成 data[0]，结果把字面量 "group" 当成了 dcc ——
-           测试直接报出 {'group'}，一眼看出是这个错。
-           ⚠️ 2026-10-21 加了子组，UserRole 可能有两种形状：
-              ("group", dcc) / ("category", dcc, cat)
-           所以这里按长度判断，别写死下标。
-        """
-        data = item.data(0, QtCore.Qt.UserRole)
-        if isinstance(data, (tuple, list)) and len(data) >= 2 \
-                and data[0] in ("group", "category"):
-            return data[1]
-        return None
-
     # ── 构建 ──────────────────────────────────
     def _build(self):
         self.clear()

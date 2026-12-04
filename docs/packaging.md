@@ -7,8 +7,8 @@
 | 类别 | 目录或文件 | 更新行为 |
 |---|---|---|
 | 官方程序 | QzTools.exe、QzUpdater.exe、_internal/ | 清单内替换 |
-| 官方功能 | plugins/、maya_actions/、max_actions/ | 清单内替换，删除上一清单已废弃文件 |
-| 官方桥接 | maya_bridge/、max_bridge/ | 清单内替换，运行中的宿主代码不会凭磁盘替换自动刷新 |
+| 官方功能 | plugins/、maya_actions/、max_actions/、blender_actions/ | 清单内替换，删除上一清单已废弃文件 |
+| 官方桥接 | maya_bridge/、max_bridge/、blender_bridge/ | 清单内替换，运行中的宿主代码不会凭磁盘替换自动刷新 |
 | 官方配置及资源 | defaults.json、version.json、ui/resources/ | 随发布更新 |
 | 用户资产 | data/、user_plugins/、temp/、backups/ | 不进入发布包，不被更新覆盖 |
 | 更新记录 | updates/ | 保存替换备份、执行结果和锁 |
@@ -32,7 +32,19 @@ QzUpdater.exe 是单独的 onefile 程序，使用自身 Python 和 Tk 运行库
 
 同一安装目录一次只允许一个更新进程。拒绝更新开发源码目录、路径越界、目录链接、非官方文件和降级包；支持同版本重新安装。旧安装若尚无 release-manifest.json，先完整部署新版，不能直接假设旧目录中的文件归属。
 
-失败信息与备份保存在 updates/install-*/result.json、backup/。正常异常和自检失败支持恢复；强制断电、进程被外部终止、磁盘损坏等不属于已验证的事务恢复范围，保留日志与备份用于人工恢复。校验值用于完整性检查，更新包应来自可信发布位置；本版尚未接入在线下载或发布签名。
+失败信息与备份保存在 updates/install-*/result.json、backup/。正常异常和自检失败支持恢复；强制断电、进程被外部终止、磁盘损坏等不属于已验证的事务恢复范围，保留日志与备份用于人工恢复。校验值用于完整性检查，更新包应来自可信发布位置。
+
+## 从早期版本升级
+
+中台内的「检查更新」从 0.1.1 开始提供。若早期 0.1.0 的独立助手提示 `blender_actions` 或 `blender_bridge` 为非官方文件，请先下载 0.1.1 完整 ZIP。新装可解压到空目录后运行 `QzTools.exe`。
+
+保留原安装路径时，先关闭原中台，再将新版 ZIP 解压到另一个目录。从新版目录运行以下命令，将两处路径替换为实际的旧版安装目录和新版 ZIP 文件：
+
+```powershell
+.\QzUpdater.exe --worker --target "C:\Tools\QzTools" --package "C:\Downloads\QzTools-0.1.1-windows-x64.zip"
+```
+
+新版助手通过清单更新原安装目录的官方文件，并保留设置、用户脚本、权重文件和备份。
 
 ## 数据与配置
 
@@ -54,4 +66,4 @@ Maya/Max 动作可以通过现有动作库重载更新；桥接核心或协议�
 
 在发布版设置页点击「检查更新」。发现更高的正式版本时，可查看说明并选择「下载并更新」。中台在后台下载、检查大小、SHA256 和包内版本，然后交给现有更新助手安装并重启。网络失败时仍可通过「从更新包更新…」使用本地 ZIP。
 
-发布时使用 `v<版本>` 标签，并在同一 GitHub Release 上传构建生成的 `QzTools-<版本>-windows-x64.zip` 和同名 `.zip.sha256`。当前在线更新不需要上传 `latest.json`，也不需要用户登录 GitHub。尚无「检查更新」的旧版本需先手动更新一次。
+发布时使用 `v<版本>` 标签，并在同一 GitHub Release 上传构建生成的 `QzTools-<版本>-windows-x64.zip` 和同名 `.zip.sha256`。当前在线更新不需要上传 `latest.json`，也不需要用户登录 GitHub。

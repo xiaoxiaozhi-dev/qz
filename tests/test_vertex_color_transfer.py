@@ -41,6 +41,22 @@ class NearestTests(unittest.TestCase):
         index=NearestIndex(coincident)
         self.assertEqual(index.size,1)
         self.assertEqual(index.nearest((8,9,10))[0],1)
+
+    def test_optional_squared_distance_keeps_near_equal_axis_bound_and_id_tie(self):
+        delta = 208.94594594594594
+        samples = [(9, (-delta, 0., 0.), (.9,) * 3), (1, (delta, 1., 0.), (.1,) * 3),
+                   (3, (delta, 0., 0.), (.3,) * 3)]
+        queries = []
+
+        def squared_distance(point, sample):
+            queries.append(sample)
+            dx, dy, dz = (a - b for a, b in zip(point, sample))
+            return dx ** 2 + dy ** 2 + dz ** 2
+
+        index = NearestIndex(samples, squared_distance=squared_distance)
+        self.assertEqual(index.nearest((0., 0., 0.)), samples[2])
+        self.assertIn(samples[2][1], queries)
+
     def test_snapshot_preserves_full_precision_and_does_not_reference_mutable_input(self):
         color=[.123456789,.234567891,.345678912]
         point=[.000000123456,2.,3.]

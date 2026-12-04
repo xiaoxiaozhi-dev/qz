@@ -499,16 +499,18 @@ class VertexColorWidget(QtWidgets.QWidget, BasePluginWidget):
     def _match_finished(self, operation, result):
         self._match_task = None
         data = result.get("data") or {}
+        elapsed = result.get("elapsed_seconds")
+        timing = f"（耗时 {elapsed:.2f} 秒）" if elapsed is not None else ""
         if not result.get("ok"):
-            self.log.error(f"[顶点颜色] 拓扑操作失败：{result.get('error', '')}")
+            self.log.error(f"[顶点颜色] 拓扑操作失败：{result.get('error', '')}{timing}")
         elif data.get("warning"):
-            self.log.warn(f"[顶点颜色] {data['warning']}")
+            self.log.warn(f"[顶点颜色] {data['warning']}{timing}")
         elif operation == "copy":
             self._match_clipboard = data
-            self.log.info(f"[顶点颜色] {data['object']} · {data['channel_name']}：已复制 {data['count']} 个顶点用于拓扑匹配")
+            self.log.info(f"[顶点颜色] {data['object']} · {data['channel_name']}：已复制 {data['count']} 个顶点用于拓扑匹配{timing}")
         else:
             self.log.info(f"[顶点颜色] {data['source']} → {data['object']} · {data['channel_name']}：按拓扑粘贴 "
-                          f"{data['vertices']} 个顶点，跳过 {data['skipped']} 个顶点")
+                          f"{data['vertices']} 个顶点，跳过 {data['skipped']} 个顶点{timing}")
         if self._match_clipboard is None:
             self.match_status.setText("拓扑剪贴板：未复制")
         else:

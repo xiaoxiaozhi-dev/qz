@@ -268,7 +268,9 @@ class QtTests(unittest.TestCase):
                 window._kick_ping('maya')
                 deadline = time.monotonic() + 3
                 while (not window._attached['maya'] or window._connection_pending['maya']) and time.monotonic() < deadline:
-                    QtTest.QTest.qWait(10)
+                    # Let the Python socket workers run while pumping Qt's callbacks.
+                    self.app.processEvents()
+                    time.sleep(.01)
                     # A scheduling delay may legitimately produce a bridge-only
                     # waiting reply. Keep probing as the production timer does.
                     if (not window._attached['maya'] and not window._ping_inflight['maya']
@@ -279,7 +281,8 @@ class QtTests(unittest.TestCase):
                 QtTest.QTest.mouseClick(button, QtCore.Qt.LeftButton)
                 deadline = time.monotonic() + 3
                 while window._connection_pending['maya'] and time.monotonic() < deadline:
-                    QtTest.QTest.qWait(10)
+                    self.app.processEvents()
+                    time.sleep(.01)
                 self.assertIsNone(window._connection_pending['maya'])
                 self.assertFalse(window._bridge_ok['maya'], window._log.toPlainText())
                 self.assertIsNone(maya_server._server_sock)

@@ -21,10 +21,10 @@ class MayaIntegration(unittest.TestCase):
         cmds.file(new=True, force=True)
         cmds.undoInfo(state=True)
         cmds.currentUnit(time="film", linear="cm", angle="deg")
-        cmds.namespace(add="角色")
-        self.root = cmds.createNode("transform", name="角色:Armature")
-        self.hip = cmds.createNode("joint", name="角色:hip", parent=self.root)
-        self.hand = cmds.createNode("joint", name="角色:hand", parent=self.hip)
+        cmds.namespace(add="character")
+        self.root = cmds.createNode("transform", name="character:Armature")
+        self.hip = cmds.createNode("joint", name="character:hip", parent=self.root)
+        self.hand = cmds.createNode("joint", name="character:hand", parent=self.hip)
         cmds.playbackOptions(minTime=2, maxTime=40)
         cmds.currentTime(12)
         cmds.select(self.root, replace=True)
@@ -56,8 +56,41 @@ class MayaIntegration(unittest.TestCase):
         self.assertFalse(cmds.objExists(result["layer"]))
         self.assertFalse(cmds.ls("qzAnimTransaction*"))
 
+    def test_import_at_different_fps_preserves_seconds_and_scene_rate(self):
+        data = {
+            "format_version": 2, "time_unit": "film", "linear_unit": "cm", "angular_unit": "deg",
+            "start_frame": -4, "end_frame": 69.12, "interpolation": "linear",
+            "nodes": {"hip": {"parent": None, "ch": {"tx": [[1, 2], [12, 4], [69.12, 5]]}}},
+        }
+        self.path.write_text(json.dumps(data), encoding="utf-8")
+        cmds.currentUnit(time="ntsc")
+        cmds.setKeyframe(self.root, attribute="ty", time=20, value=2)
+        cmds.playbackOptions(minTime=2, maxTime=40)
+        cmds.currentTime(12)
+        before = self.path.read_bytes()
+        result = core.import_animation(str(self.path))
+        layer = result["layer"]
+        curve = cmds.animLayer(layer, q=True, findCurveForPlug=self.hip + ".translateX")
+        times = cmds.keyframe(curve, q=True, timeChange=True)
+        self.assertEqual(len(times), 3)
+        for time, expected in zip(times, (1.25, 15, 86.4)):
+            self.assertAlmostEqual(time, expected)
+        self.assertAlmostEqual(cmds.getAttr(self.hip + ".tx", time=15), 4)
+        zero_curve = cmds.animLayer(layer, q=True, findCurveForPlug=self.hip + ".rotateZ")
+        self.assertEqual(cmds.keyframe(zero_curve, q=True, timeChange=True), [-5])
+        self.assertAlmostEqual(cmds.playbackOptions(q=True, maxTime=True), 86.4)
+        self.assertEqual(cmds.playbackOptions(q=True, minTime=True), -5)
+        self.assertEqual(cmds.currentTime(q=True), -5)
+        self.assertEqual(cmds.currentUnit(q=True, time=True), "ntsc")
+        self.assertEqual(cmds.keyframe(self.root, attribute="ty", q=True, timeChange=True), [20])
+        self.assertEqual(self.path.read_bytes(), before)
+        cmds.undo()
+        self.assertFalse(cmds.objExists(layer))
+        self.assertEqual(cmds.currentUnit(q=True, time=True), "ntsc")
+        self.assertEqual(cmds.keyframe(self.root, attribute="ty", q=True, timeChange=True), [20])
+
     def test_non_root_current_namespace_still_creates_root_layer(self):
-        cmds.namespace(setNamespace=":角色")
+        cmds.namespace(setNamespace=":character")
         try:
             result = core.import_animation(str(self.path), root_node=cmds.ls(self.root, long=True)[0])
             self.assertTrue(result["layer"].startswith("AJT_"))
@@ -124,16 +157,18 @@ class MayaIntegration(unittest.TestCase):
         source = min(files, key=lambda path: path.stat().st_size)
         data = core.read_animation(source)
         cmds.file(new=True, force=True)
-        cmds.namespace(add="测试角色")
+        if data.get("time_unit"):
+            cmds.currentUnit(time=data["time_unit"])
+        cmds.namespace(add="library_test")
         created = {}
-        root = cmds.createNode("transform", name="测试角色:Armature")
+        root = cmds.createNode("transform", name="library_test:Armature")
         created["Armature"] = root
         def ensure(name):
             if name not in created:
                 record = data["nodes"].get(name, {})
                 parent_name = record.get("parent")
                 parent = ensure(parent_name) if parent_name else root
-                created[name] = cmds.createNode("joint", name="测试角色:" + name, parent=parent)
+                created[name] = cmds.createNode("joint", name="library_test:" + name, parent=parent)
             return created[name]
         for name in data["nodes"]:
             ensure(name)
@@ -148,17 +183,26 @@ class MayaIntegration(unittest.TestCase):
         print("REAL MAYA LEGACY FILE:", source.name, result["imported_nodes"], "nodes", flush=True)
 
 
+def run():
+    global cmds, core
+    import maya.cmds as cmds
+    from maya_actions import _js_anim_core as core
+
+    result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(MayaIntegration))
+    passed = result.testsRun - len(result.failures) - len(result.errors) - len(result.skipped)
+    print("MAYA PASS %d / %d" % (passed, result.testsRun), flush=True)
+    return dict(ok=result.wasSuccessful(), passed=passed, skipped=len(result.skipped), total=result.testsRun,
+                failures=[(str(test), detail) for test, detail in result.failures + result.errors])
+
+
 if __name__ == "__main__":
     initialized = "--initialized" in sys.argv
     if not initialized:
         import maya.standalone
         maya.standalone.initialize(name="python")
-    import maya.cmds as cmds
-    from maya_actions import _js_anim_core as core
-    result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(MayaIntegration))
-    status = 0 if result.wasSuccessful() else 1
-    print("MAYA PASS %d / %d" % (result.testsRun - len(result.failures) - len(result.errors), result.testsRun), flush=True)
+    status = 0 if run()["ok"] else 1
     if initialized:
+        import maya.cmds as cmds
         cmds.quit(force=True, exitCode=status)
     else:
         import maya.standalone

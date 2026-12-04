@@ -18,6 +18,11 @@ CHANNELS = {
     "rx": "rotateX", "ry": "rotateY", "rz": "rotateZ",
 }
 LAYER_PREFIX = "AJT_"
+_TIME_UNITS = {
+    "hour": "kHours", "min": "kMinutes", "sec": "kSeconds", "millisec": "kMilliseconds",
+    "game": "kGames", "film": "kFilm", "pal": "kPALFrame", "ntsc": "kNTSCFrame",
+    "show": "kShowScan", "palf": "kPALField", "ntscf": "kNTSCField", "29.97df": "k29_97DF",
+}
 
 
 def _cmds():
@@ -250,15 +255,33 @@ def delete_layer(layer):
     return list_layers()
 
 
+def _import_time_scale(cmds, source):
+    # Files with no timing metadata retain their frame numbers in the scene.
+    if not source or source == cmds.currentUnit(q=True, time=True):
+        return 1
+    from maya.api.OpenMaya import MTime
+
+    enum = _TIME_UNITS.get(source, "") if isinstance(source, str) else ""
+    if isinstance(source, str) and source.endswith("fps"):
+        enum = "k" + source[:-3].replace(".", "_") + "FPS"
+    unit = getattr(MTime, enum, None)
+    if unit is None:
+        raise ValueError("不支持的动作时间单位：%r" % source)
+    return MTime(1., unit).asUnits(MTime.uiUnit())
+
+
 def import_animation(json_path, root_node=None):
     data = read_animation(json_path)
     cmds = _cmds()
     root = _root(cmds, root_node)
     matched, skipped = _import_plan(cmds, data, root)
     # 旧 JSON 没有单位信息，继续按当前 Maya 单位解释。
-    for key, flag in (("time_unit", "time"), ("linear_unit", "linear"), ("angular_unit", "angle")):
+    for key, flag in (("linear_unit", "linear"), ("angular_unit", "angle")):
         if data.get(key) and data[key] != cmds.currentUnit(q=True, **{flag: True}):
             raise ValueError("动作的 %s 与当前场景不同，请先统一单位" % key)
+    time_scale = _import_time_scale(cmds, data.get("time_unit"))
+    start = _number(data["start_frame"] * time_scale, "换算后的起始帧")
+    end = _number(data["end_frame"] * time_scale, "换算后的结束帧")
     name = os.path.splitext(os.path.basename(json_path))[0]
     layer = LAYER_PREFIX + hashlib.md5(name.encode("utf-8")).hexdigest()[:8]
     if cmds.objExists(layer):
@@ -280,14 +303,13 @@ def import_animation(json_path, root_node=None):
                     options = {}
                     if data.get("interpolation") == "linear":
                         options.update(inTangentType="linear", outTangentType="linear")
-                    count = cmds.setKeyframe(node, attribute=attr, value=value, time=frame,
+                    count = cmds.setKeyframe(node, attribute=attr, value=value, time=frame * time_scale,
                                              animLayer=temporary, noResolve=True, **options)
                     if not count:
                         raise RuntimeError("关键帧写入失败：%s.%s @ %s" % (node, attr, frame))
                     total_keys += count
         for key, value in {
-            "displayName": name, "startFrame": data["start_frame"],
-            "endFrame": data["end_frame"], "qzRoot": root,
+            "displayName": name, "startFrame": start, "endFrame": end, "qzRoot": root,
             "qzSourcePath": os.path.abspath(json_path), "qzBaseStart": base_start,
             "qzBaseEnd": base_end, "qzBaseTime": base_time,
         }.items():

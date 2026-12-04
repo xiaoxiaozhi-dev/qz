@@ -22,6 +22,14 @@ def run(rt,tool,output):
         com=rt.biped.createNew(100.,-90.,rt.Point3(0,0,0))
         com.parent=group
         biped=[n for n in rt.objects if tool._is_biped(rt,n) and n!=com and 'Footsteps' not in unicode(n.name)]
+        pelvis=next(n for n in biped if unicode(n.name).endswith(' Pelvis'))
+        rt.convertToPoly(pelvis)
+        assert rt.classOf(pelvis)==rt.Editable_Poly and not tool._is_biped(rt,pelvis)
+        assert rt.classOf(pelvis.controller)==rt.BipSlave_Control
+        assert not rt.isProperty(pelvis,rt.Name('rotation'))
+        assert tool._pose_kind(rt,pelvis)=='biped'
+        assert tool._local_rotation(rt,pelvis)['mode']==2
+        assert tool._local_rotation(rt,root)['mode']==0
         mesh=rt.plane(name='CharacterMesh')
         skin=rt.Skin();rt.addModifier(mesh,skin);tool._activate(rt,mesh,skin)
         influences=[root,child]+biped
@@ -88,28 +96,29 @@ def run(rt,tool,output):
             if any(abs(x-y)>limits[0] for x,y in zip(a[:3],b[:3])) or any(abs(x-y)>max(abs(x),1e-12)*2e-5 for x,y in zip(a[3:],b[3:])):
                 failures.append((path,a,b))
         assert not failures,failures
-    child.name='RenamedSpine';mismatch=tool.run('apply_last_pose')
-    assert mismatch['failed'] and '不匹配' in mismatch['errors'][0]['error'],mismatch
+    # A cache with no common paths must never write to the scene.
+    memory.last_pose=dict(cached, rows=[dict(cached['rows'][0], path=('UnrelatedBone',))])
+    try:
+        mismatch=tool.run('apply_last_pose')
+        assert mismatch['failed'] and '没有可匹配的骨骼' in mismatch['errors'][0]['error'],mismatch
+    finally:
+        memory.last_pose=cached
     assert not tool._pose_failures(rt,originals,limits)
-    child.name='SpineBone'
     duplicate=rt.boneSys.createBone(rt.Point3(0,0,10),rt.Point3(0,0,18),rt.Point3(1,0,0))
     duplicate.name,duplicate.parent='SpineBone',root
     ambiguous=tool.run('apply_last_pose')
     assert ambiguous['failed'] and '不唯一' in ambiguous['errors'][0]['error'],ambiguous
     rt.delete(duplicate)
-    setter=tool._set_local_rotation;calls=[0]
-    def fail_once(*args):
-        calls[0]+=1
-        if calls[0]==3:
-            raise RuntimeError('injected local rotation failure')
-        return setter(*args)
-    before_rotations=[(n,tool._local_rotation(rt,n)) for n,_ in targets]
-    tool._set_local_rotation=fail_once
-    try: rejected=tool.run('apply_last_pose')
-    finally: tool._set_local_rotation=setter
-    assert rejected['failed'] and '已恢复并读回核对' in rejected['errors'][0]['error'],(rejected,tool._pose_failures(rt,originals,limits),tool._rotation_failures(rt,before_rotations))
-    assert not tool._pose_failures(rt,originals,limits)
-    same_channels();assert memory.last_pose is cached
+    child.name='RenamedSpine'
+    child_before=tool._local_rotation(rt,child)
+    partial=tool.run('apply_last_pose')
+    assert not partial['failed'],partial
+    report=partial['reports'][0]
+    assert report['bones']==len(targets)-1 and report['cached_unmatched']==report['current_unmatched']==1,report
+    assert not tool._rotation_failures(rt,[(child,child_before)])
+    assert not tool._rotation_failures(rt,[(node,rotation) for node,rotation in targets if node!=child])
+    assert memory.last_pose is cached and memory.applied_source is None
+    child.name='SpineBone'
     restored=tool.run('apply_last_pose')
     assert not restored['failed'] and restored['count']==1,restored
     assert not tool._rotation_failures(rt,targets),tool._rotation_failures(rt,targets)
@@ -120,7 +129,51 @@ def run(rt,tool,output):
     again=reloaded.run('apply_last_pose')
     assert not again['failed'] and not reloaded._rotation_failures(rt,targets),again
     same_channels();assert reloaded._pose_memory().last_pose is cached
+    # Test native undo on a separate PRS rig, with a partial cache and an
+    # injected failure after the first actual rotation write.
+    rt.resetMaxFile(rt.Name('noPrompt'))
+    parent=rt.boneSys.createBone(rt.Point3(0,0,0),rt.Point3(0,0,10),rt.Point3(1,0,0))
+    child=rt.boneSys.createBone(rt.Point3(0,0,10),rt.Point3(0,0,18),rt.Point3(1,0,0))
+    child.parent=parent
+    mesh=rt.plane()
+    skin=rt.Skin();rt.addModifier(mesh,skin);reloaded._activate(rt,mesh,skin)
+    for bone in (parent,child):
+        rt.skinOps.addBone(skin,bone,1)
+    rt.select(mesh)
+    original_pose=reloaded._capture_pose(rt,[parent,child])
+    for bone in (parent,child):
+        rt.rotate(bone,rt.eulerAngles(5,10,15))
+    prs_cache=reloaded._capture_pose(rt,[parent,child])
+    prs_cache['rows'].append(dict(prs_cache['rows'][0],path=('UnrelatedBone',)))
+    reloaded._pose_memory().last_pose=prs_cache
+    original_index=reloaded._pose_index(rt,[parent,child])
+    for row in original_pose['rows']:
+        reloaded._set_local_rotation(rt,original_index[tuple(row['path'])],row['rotation'])
+    names=[bone.name for bone in (parent,child,mesh)]
+    fixture_file=os.path.join(output,'partial-rollback.max')
+    rt.saveMaxFile(fixture_file,quiet=True)
+    rt.loadMaxFile(fixture_file,quiet=True)
+    parent,child,mesh=[rt.getNodeByName(name) for name in names]
+    rt.select(mesh)
+    before_rotations=[(bone,reloaded._local_rotation(rt,bone)) for bone in (parent,child)]
+    setter=reloaded._set_local_rotation
+    calls=[]
+    def fail_once(*args):
+        calls.append(args[1])
+        if len(calls)==2:
+            raise RuntimeError('injected local rotation failure')
+        return setter(*args)
+    reloaded._set_local_rotation=fail_once
+    try:
+        rejected=reloaded.run('apply_last_pose')
+    finally:
+        reloaded._set_local_rotation=setter
+    assert len(calls)>=2 and rejected['failed'],rejected
+    failures=reloaded._rotation_failures(rt,before_rotations)
+    assert not failures,(rejected,failures)
+    assert '\u5df2\u6062\u590d\u5e76\u8bfb\u56de\u6838\u5bf9' in rejected['errors'][0]['error'],rejected
+    assert reloaded._pose_memory().last_pose is prs_cache
     return dict(cross_file=True,bones=len(targets),changed_handles=True,empty_rejected=True,
-                mismatch_rejected=True,duplicates_rejected=True,rollback_verified=True,
+                partial_applied=True,zero_matches_rejected=True,duplicates_rejected=True,rollback_verified=True,
                 cache_survives_reload=True,weights_preserved=True,reusable=True,
                 local_rotation_only=True,position_scale_preserved=True,parent_transform_changed=True)

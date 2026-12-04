@@ -178,7 +178,7 @@ class LogicTests(unittest.TestCase):
     def test_prs_pose_preserves_an_already_correct_scale_track(self):
         bone = types.SimpleNamespace(transform='before')
         with patch.object(tool, '_pose_error', return_value=(1., 20., 1e-6)), \
-             patch.object(tool, '_is_biped', return_value=False), \
+             patch.object(tool, '_biped_pose_kind', return_value=None), \
              patch.object(tool, '_set_prs_components', return_value=True) as components:
             tool._set_pose(None, bone, 'target', (.0002, .001, 2e-5))
         self.assertEqual(bone.transform, 'before')
@@ -188,7 +188,7 @@ class LogicTests(unittest.TestCase):
         for error, supported in [((1., 20., .2), True), ((1., 20., 1e-6), False)]:
             bone = types.SimpleNamespace(transform='before')
             with patch.object(tool, '_pose_error', return_value=error), \
-                 patch.object(tool, '_is_biped', return_value=False), \
+                 patch.object(tool, '_biped_pose_kind', return_value=None), \
                  patch.object(tool, '_set_prs_components', return_value=supported):
                 tool._set_pose(None, bone, 'target', (.0002, .001, 2e-5))
             self.assertEqual(bone.transform, 'target')

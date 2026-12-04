@@ -337,8 +337,6 @@ class Canvas(QtWidgets.QGraphicsView):
         # 右键按下瞬间的选区快照，供 contextMenuEvent 判定启用状态
         self._ctx_sel_snapshot: list = []
 
-        # 画布背景加点淡网格
-        self._draw_grid()
         self._scene.setSceneRect(-10000, -10000, 20000, 20000)
 
         # 配置 view
@@ -607,10 +605,6 @@ class Canvas(QtWidgets.QGraphicsView):
                 content.action_label = info.name
                 if info.user_script is not None:
                     content.set_script(info.user_script)
-
-    def plugin_content(self, key):
-        proxy = self._proxies.get(key)
-        return proxy.node().content() if proxy is not None else None
 
     def open_plugin(self, info: PluginInfo, x: Optional[int] = None, y: Optional[int] = None):
         """打开插件到画布。x/y=None 表示中央。
@@ -955,12 +949,6 @@ class Canvas(QtWidgets.QGraphicsView):
             return
         super().mouseReleaseEvent(event)
 
-    # ── 选中态 ──────────────────────────────────
-    def _selected_plugin_id(self) -> Optional[tuple]:
-        """兼容旧接口：返回第一个选中的复合键。"""
-        sel = self.selected_ids()
-        return sel[0] if sel else None
-
     def _arrow_move(self, key):
         """选中节点的方向键微调（5px）。多选时全部一起移动。"""
         sel = self.selected_ids()
@@ -989,25 +977,7 @@ class Canvas(QtWidgets.QGraphicsView):
             proxy.setPos(proxy.pos().x() + dx, proxy.pos().y() + dy)
             self.node_moved.emit(pid, proxy.pos().x(), proxy.pos().y())
 
-    # ── 节点拖动结束 ──────────────────────────────
-    def _on_item_moved(self, plugin_id: str, x: float, y: float):
-        self.node_moved.emit(plugin_id, x, y)
-
     # ── 画网格 ──────────────────────────────────
-    def _draw_grid(self):
-        """添加一个超大的 grid line item 撑满 scene。"""
-        # 简单做法：paintEvent 自画。下面用 graphics item 做一次
-        from PySide6.QtWidgets import QGraphicsLineItem
-        from PySide6.QtGui import QPen, QColor
-        # 50px 网格
-        pen = QPen(QColor(58, 58, 58, 60))
-        pen.setStyle(QtCore.Qt.DashLine)
-        pen.setWidth(0)
-        # 把细网格画在 scene 的前景层
-        # 其实最简洁的做法是 view 的 drawBackground，下面用 prepare
-        self.setStyleSheet("")
-        self._grid_pen = pen
-
     def drawBackground(self, painter: QtGui.QPainter, rect: QtCore.QRectF):
         super().drawBackground(painter, rect)
         painter.setRenderHint(QtGui.QPainter.Antialiasing, False)

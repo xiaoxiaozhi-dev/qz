@@ -1,0 +1,8 @@
+{
+  "id": "display_settings",
+  "name": "显示设置",
+  "dcc": "max",
+  "icon": "",
+  "widget_factory": "widget.create_widget",
+  "shortcut": ""
+}

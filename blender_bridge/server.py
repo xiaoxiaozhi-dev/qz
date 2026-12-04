@@ -138,7 +138,8 @@ class _Bridge(socketserver.ThreadingTCPServer):
                 if action == "user_script_blender":
                     params["user_root"] = self.user_root
                 long_running = (action in {"fbx_export_maya", "fbx_receive_maya", "skin_weights_receive_maya",
-                                           "vertex_positions_receive_maya"}
+                                           "skin_weights_target_transfer", "skin_weights_receive_transfer",
+                                           "vertex_positions_receive_maya", "local_mirror_blender"}
                                 or (action == "user_script_blender" and params.get("op", "run") == "run"))
                 task = self.task = _Task(ACTIONS[action], params)
 

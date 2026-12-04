@@ -1,10 +1,14 @@
 """Replace mapped weights on an existing Blender mesh after full validation."""
 from array import array
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from itertools import product
 from math import dist, floor, isfinite
 from pathlib import Path
 import sys
+import time
+from uuid import uuid4
+
+from max_bridge.skin_transfer_names import SceneNames
 
 
 POSITION_TOLERANCE = 1e-5  # meters, in the original world placement
@@ -138,7 +142,7 @@ def _weight_rows(path, vertices, names):
     return groups
 
 
-def _write_groups(obj, new_weights):
+def _write_groups(obj, new_weights, *, verify=False):
     groups = obj.vertex_groups
     existing = {groups[name].index: name for name in new_weights if name in groups}
     if any(groups[name].lock_weight for name in existing.values()):
@@ -165,6 +169,15 @@ def _write_groups(obj, new_weights):
                 group.remove(all_ids)
             for weight, ids in weights.items():
                 group.add(ids, weight, 'REPLACE')
+        if verify:
+            pending = {groups[name].index: iter(zip(weights.vertices, weights.weights))
+                       for name, weights in new_weights.items()}
+            for vertex in obj.data.vertices:
+                for item in vertex.groups:
+                    if item.group in pending and next(pending[item.group], None) != (vertex.index, item.weight):
+                        raise RuntimeError(f'顶点 {vertex.index} 的权重读回与发送端不一致')
+            if any(next(rows, None) is not None for rows in pending.values()):
+                raise RuntimeError('Blender 权重读回缺少源影响')
     except Exception as exc:
         try:
             for group in reversed(created):
@@ -196,4 +209,173 @@ def receive_maya(directory, source, target):
     return dict(name=obj.name, armature=rig.name, vertices=source['vertices'], groups=len(names))
 
 
-ACTIONS = {'skin_weights_target_maya': target_maya, 'skin_weights_receive_maya': receive_maya}
+def _transfer_target(source):
+    import bpy
+    from blender_actions._skin_weight_ops import _binding, _check_mesh, _linear
+
+    scene = bpy.context.scene
+    if (not isinstance(source, dict) or not isinstance(source.get("name"), str) or not source["name"]
+            or type(source.get("vertices")) is not int or source["vertices"] < 1):
+        raise ValueError("源模型名称或顶点数无效")
+    obj = SceneNames((obj.name, obj) for obj in scene.objects if obj.type == "MESH").require(
+        source["name"], "模型")
+    if obj.mode != "OBJECT":
+        raise ValueError(f"请将 Blender 目标模型 {obj.name} 切换到物体模式")
+    _check_mesh(obj)
+    if len(obj.data.vertices) != source["vertices"]:
+        raise ValueError(f"模型 {obj.name} 顶点数不一致：源 {source['vertices']}，Blender {len(obj.data.vertices)}")
+    modifiers = [modifier for modifier in obj.modifiers if modifier.type == "ARMATURE"]
+    if len(modifiers) == 1 and modifiers[0].object is None:
+        skin, rig = modifiers[0], None
+        if not skin.use_vertex_groups or skin.use_bone_envelopes or skin.vertex_group or skin.use_multi_modifier:
+            raise ValueError("未绑定的骨架修改器需要使用单层骨骼顶点组")
+    else:
+        skin, rig = _binding(scene, obj, required=False)
+    _linear(skin)
+    if skin is not None and not skin.show_viewport:
+        raise ValueError("目标骨架修改器未启用")
+    identity = dict(name=obj.name, scene=scene.session_uid, mesh=obj.session_uid, data=obj.data.session_uid,
+                    vertices=len(obj.data.vertices), modifier=skin.as_pointer() if skin else None,
+                    rig=rig.session_uid if rig else None, rig_data=rig.data.session_uid if rig else None)
+    return obj, skin, rig, identity
+
+
+_TRANSFER_TARGETS = OrderedDict()
+
+
+def target_transfer(source):
+    identity = _transfer_target(source)[3]
+    identity["token"] = uuid4().hex
+    _TRANSFER_TARGETS[identity["token"]] = (time.monotonic(), identity.copy(), source["name"])
+    if len(_TRANSFER_TARGETS) > 8:
+        _TRANSFER_TARGETS.popitem(last=False)
+    return identity
+
+
+def _transfer_bones(bones, names):
+    return SceneNames((bone.name, bone.name) for bone in bones).bones(names)
+
+
+def _transfer_rig(scene, rig, names):
+    from blender_actions._skin_weight_ops import _deform_bones
+
+    if rig is not None:
+        return rig, _transfer_bones(_deform_bones(rig), names)
+    matches, errors = [], []
+    for candidate in scene.objects:
+        if candidate.type == "ARMATURE":
+            try:
+                matches.append((candidate, _transfer_bones(_deform_bones(candidate), names)))
+            except ValueError as exc:
+                errors.append(f"{candidate.name}：{exc}")
+    if not matches:
+        detail = "；".join(errors) if errors else "场景没有骨架"
+        raise ValueError(f"找不到可绑定的 Blender 骨架（所需骨骼 {'、'.join(names)}）：{detail}")
+    if len(matches) != 1:
+        raise ValueError("多个 Blender 骨架包含所需骨骼：" + "、".join(rig.name for rig, _ in matches))
+    return matches[0]
+
+
+class _TransferGroup:
+    def __init__(self):
+        self.vertices = array('I')
+        self.weights = array('f')
+
+    def add(self, vertex, weight):
+        self.vertices.append(vertex)
+        self.weights.append(weight)
+
+    def items(self):
+        for start in range(0, len(self.vertices), 4096):
+            grouped = defaultdict(list)
+            for vertex, weight in zip(self.vertices[start:start + 4096], self.weights[start:start + 4096]):
+                grouped[weight].append(vertex)
+            yield from grouped.items()
+
+
+def _transfer_rows(path, vertices, names):
+    width = len(names)
+    row_bytes = width * 8
+    if path.stat().st_size != vertices * row_bytes:
+        raise ValueError('密集权重文件尺寸不匹配')
+    groups = {name: _TransferGroup() for name in names}
+    batch = max(1, 65536 // width)
+    with path.open('rb') as stream:
+        for start in range(0, vertices, batch):
+            count = min(batch, vertices - start)
+            values = array('d')
+            values.fromfile(stream, count * width)
+            if sys.byteorder != 'little':
+                values.byteswap()
+            for row_index in range(count):
+                vertex = start + row_index
+                row = values[row_index * width:(row_index + 1) * width]
+                if not any(row) or any(not isfinite(value) or not 0. <= value <= 1. for value in row):
+                    raise ValueError(f'顶点 {vertex} 包含全零、非有限或超出 0～1 范围的权重')
+                for name, value, rounded in zip(names, row, array('f', row)):
+                    if value:
+                        if not rounded:
+                            raise ValueError(f'顶点 {vertex} 的骨骼 {name} 权重低于 Blender 可表示精度')
+                        groups[name].add(vertex, rounded)
+    return groups
+
+
+def receive_transfer(directory, source, target):
+    import bpy
+    from blender_actions._skin_weight_ops import TRANSFER_MAX_VALUES, _deform_bones
+
+    path = Path(directory).resolve()
+    if not path.is_dir() or not path.name.startswith('qz-skin-transfer-'):
+        raise ValueError('无效的权重发送临时目录')
+    if not isinstance(target, dict) or not isinstance(target.get('token'), str):
+        raise ValueError('缺少 Blender 目标预检身份')
+    captured = _TRANSFER_TARGETS.pop(target['token'], None)
+    if captured is None or time.monotonic() - captured[0] > 1800 or target != captured[1]:
+        raise ValueError('Blender 目标预检已失效或身份已变化')
+    if not isinstance(source, dict) or source.get('name') != captured[2]:
+        raise ValueError('源模型名称与 Blender 目标预检不符')
+    vertices = source.get('vertices')
+    names = source.get('bone_names')
+    if (not isinstance(names, list) or not names or any(not isinstance(name, str) or not name for name in names)
+            or len(set(names)) != len(names)):
+        raise ValueError('源骨骼名称缺失、无效或重复')
+    if type(vertices) is not int or vertices < 1:
+        raise ValueError('源顶点数量无效')
+    if vertices * len(names) > TRANSFER_MAX_VALUES:
+        raise ValueError('源密集权重超过 128 MiB 直传上限')
+    method = source.get('skinning_method', 0)
+    if type(method) is not int or method != 0:
+        raise ValueError('Blender 直发接收只支持普通线性蒙皮')
+    obj, skin, rig, identity = _transfer_target(source)
+    if identity != {key: value for key, value in target.items() if key != 'token'}:
+        raise ValueError('Blender 目标网格或绑定已变化，请重新发送')
+    incoming = _transfer_rows(path / 'mesh-0.weights', vertices, names)
+    used = [name for name in names if incoming[name].vertices]
+    previous_rig = rig
+    rig, matched = _transfer_rig(bpy.context.scene, previous_rig, used)
+    weights = {name: incoming[source_name] for source_name, name in zip(used, matched)}
+    for bone in _deform_bones(rig):
+        if bone.name in obj.vertex_groups:
+            weights.setdefault(bone.name, _TransferGroup())
+
+    added = sum(obj.vertex_groups.get(name) is None for name in matched)
+    created = None
+    try:
+        if skin is None:
+            created = obj.modifiers.new(name='Armature', type='ARMATURE')
+            created.object = rig
+        elif previous_rig is None:
+            skin.object = rig
+        _write_groups(obj, weights, verify=True)
+    except Exception:
+        if created is not None:
+            obj.modifiers.remove(created)
+        elif skin is not None and previous_rig is None:
+            skin.object = None
+        raise
+    return dict(name=obj.name, armature=rig.name, vertices=vertices, groups=len(matched),
+                added_bones=added, created_skin=created is not None)
+
+
+ACTIONS = {'skin_weights_target_maya': target_maya, 'skin_weights_receive_maya': receive_maya,
+           'skin_weights_target_transfer': target_transfer, 'skin_weights_receive_transfer': receive_transfer}

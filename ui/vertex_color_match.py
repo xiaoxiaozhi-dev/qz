@@ -1,6 +1,8 @@
-"""Match whole Max poly topology in the hub, then filter to the color overlap."""
+"""Match Max poly selections directly or find their overlap on the full meshes."""
 from collections import Counter, defaultdict
 from functools import lru_cache
+from math import isfinite
+from time import perf_counter
 
 import numpy as np
 
@@ -20,8 +22,23 @@ def _label_cycle(face):
     return min(row[i:] + row[:i] for row in (face, face[::-1]) for i in range(len(row)))
 
 
+def _uv_profile(faces, count, rows):
+    if not isinstance(rows, (list, tuple)) or len(rows) != len(faces):
+        return None
+    profiles = [set() for _ in range(count)]
+    for face, coords in zip(faces, rows):
+        if not isinstance(coords, (list, tuple)) or len(face) != len(coords):
+            return None
+        for v, coord in zip(face, coords):
+            if (not isinstance(coord, (list, tuple)) or len(coord) != 2
+                    or not all(isinstance(c, (int, float)) and isfinite(c) for c in coord)):
+                return None
+            profiles[v].add(tuple(round(c, 7) for c in coord))
+    return [tuple(sorted(row)) for row in profiles]
+
+
 class _Mesh:
-    def __init__(self, data):
+    def __init__(self, data, edge_incidence=None):
         self.points = np.asarray(data["points"], dtype=float)
         self.faces = [tuple(v - 1 for v in face) for face in data["faces"]]
         self.incident = [[] for _ in self.points]
@@ -39,14 +56,19 @@ class _Mesh:
                 self.edges[tuple(sorted((v, face[k - 1])))].append(i)
         if any(not row for row in self.incident) or any(len(row) > 2 for row in self.edges.values()):
             raise MatchError("存在孤立顶点或非流形边，未粘贴")
+        self.edge_incidence = edge_incidence
+        if edge_incidence is not None and (edge_incidence.keys() != self.edges.keys()
+                                           or any(n > 2 for n in edge_incidence.values())):
+            raise MatchError("选区含有未被完整选中面覆盖的边或非流形边")
         self.arity = [tuple(sorted(len(self.faces[i]) for i, _ in row)) for row in self.incident]
-        uv = data.get("uv")
-        profiles = [set() for _ in self.points]
-        if uv is not None:
-            for f, coords in zip(self.faces, uv, strict=True):
-                for v, coord in zip(f, coords, strict=True):
-                    profiles[v].add(tuple(round(c, 7) for c in coord))
-        self.uv = [tuple(sorted(row)) for row in profiles] if uv is not None else None
+        rows = data.get("uv_channels")
+        rows = rows if isinstance(rows, dict) else {}
+        self.uv_channels = {}
+        for channel in ("1", "2", "3", "4", "5"):
+            coords = data.get("uv") if channel == "1" else rows.get(channel)
+            profile = _uv_profile(self.faces, len(self.points), coords)
+            if profile is not None:
+                self.uv_channels[channel] = profile
 
         visited = set()
         vertex_comp = {}
@@ -72,10 +94,10 @@ class _Mesh:
             self.components.append(component)
 
 
-def _refine(a, b, use_uv):
+def _refine(a, b, uv=None):
     labels = [m.arity for m in (a, b)]
-    if use_uv:
-        keys = [list(zip(m.arity, m.uv)) for m in (a, b)]
+    if uv is not None:
+        keys = [list(zip(m.arity, profile)) for m, profile in zip((a, b), uv)]
         left, right = map(Counter, keys)
         # Ignore UV outliers on either side; retain their topology signatures.
         labels = [[key if left[key] == right[key] else (arity, None)
@@ -106,6 +128,38 @@ def _refine(a, b, use_uv):
     return labels
 
 
+def _uv_compatible(a, b, pair):
+    left, right = [Counter(zip(mesh.arity, uv)) for mesh, uv in zip((a, b), pair)]
+    return sum((left & right).values()) >= min(0.8 * len(a.points), len(a.points) - 1)
+
+
+def _uv_candidates(a, b):
+    compatible = {}
+    for channel in sorted(a.uv_channels.keys() & b.uv_channels.keys()):
+        pair = a.uv_channels[channel], b.uv_channels[channel]
+        if _uv_compatible(a, b, pair):
+            compatible[channel] = pair
+    if len(compatible) > 1:
+        # Combine matching per-channel profiles without requiring equal map IDs or
+        # a perfect UV match, as vertices may be split differently at seams.
+        joint = tuple(list(zip(*side)) for side in zip(*compatible.values()))
+        if _uv_compatible(a, b, joint):
+            yield joint
+    if "1" in compatible:
+        yield compatible["1"]
+
+
+def _match_options(a, b):
+    for uv in _uv_candidates(a, b):
+        try:
+            candidates = _options(a, b, _refine(a, b, uv))
+            list(_groups(candidates))
+            return candidates
+        except MatchError:
+            continue
+    return _options(a, b, _refine(a, b))
+
+
 def _walk(a, b, labels, start, ordered):
     vertices, inverse, faces, target_faces = {}, {}, {}, set()
     queue = [(start, ordered)]
@@ -130,9 +184,12 @@ def _walk(a, b, labels, start, ordered):
         target_faces.add(j)
         for k, v in enumerate(f):
             u = f[k - 1]
-            left = a.edges[tuple(sorted((u, v)))]
-            right = b.edges[tuple(sorted((vertices[u], vertices[v])))]
+            edge = tuple(sorted((u, v)))
+            mapped_edge = tuple(sorted((vertices[u], vertices[v])))
+            left, right = a.edges[edge], b.edges[mapped_edge]
             if len(left) != len(right):
+                return None
+            if a.edge_incidence is not None and a.edge_incidence[edge] != b.edge_incidence[mapped_edge]:
                 return None
             if len(left) == 1:
                 continue
@@ -274,7 +331,7 @@ def _local_predictor(a, b, anchors, size):
     return predict, spread
 
 
-def _choose(a, b, candidates, colors, selected, mask):
+def _choose(a, b, candidates, colors, selected, mask, allow_geometry=True):
     groups = list(_groups(candidates))
     anchors = {}
     for source, _ in groups:
@@ -299,6 +356,8 @@ def _choose(a, b, candidates, colors, selected, mask):
         if not winner:
             raise MatchError("网格片无法一一对应，未粘贴")
         if any(len(o) > 1 for o in outputs.values()):
+            if not allow_geometry:
+                raise MatchError("选区存在多套会贴出不同颜色的对应关系")
             signature = None
             if predictors is None:
                 predictors = [_local_predictor(a, b, anchors, n) for n in (24, 64)]
@@ -323,36 +382,88 @@ def _choose(a, b, candidates, colors, selected, mask):
     return mapping
 
 
-def build_patch(source, target, mask):
-    """Validate a bijection over all faces before returning selected channel writes."""
-    if len(source["points"]) != len(target["points"]) or len(source["faces"]) != len(target["faces"]):
-        raise MatchError("两个模型的顶点数或面数不同，未粘贴")
-    a, b = _Mesh(source), _Mesh(target)
+def _validated_mapping(a, b, colors, selected, mask, allow_geometry=True):
     if not a.faces or Counter(map(len, a.faces)) != Counter(map(len, b.faces)):
         raise MatchError("两个模型的面结构不同，未粘贴")
-    colors = {int(v) - 1: tuple(c) for v, c in source["colors"]}
-    selected = {v - 1 for v in target["selected"]}
-    use_uv = a.uv is not None and b.uv is not None
-    if use_uv:
-        ca, cb = [Counter(zip(m.arity, m.uv)) for m in (a, b)]
-        use_uv = sum((ca & cb).values()) >= min(0.8 * len(a.points), len(a.points) - 1)
-    if use_uv:
-        try:
-            candidates = _options(a, b, _refine(a, b, True))
-            list(_groups(candidates))
-        except MatchError:
-            use_uv = False
-    if not use_uv:
-        candidates = _options(a, b, _refine(a, b, False))
-    mapping = _choose(a, b, candidates, colors, selected, mask)
+    candidates = _match_options(a, b)
+    mapping = _choose(a, b, candidates, colors, selected, mask, allow_geometry)
     if (len(mapping) != len(a.points) or len(set(mapping.values())) != len(b.points)
             or {_cycle(tuple(mapping[v] for v in f)) for f in a.faces} != b.face_index.keys()):
         raise MatchError("无法核对全部面的连接，未粘贴")
+    if a.edge_incidence is not None:
+        mapped_edges = {tuple(sorted((mapping[v], mapping[w]))): count
+                        for (v, w), count in a.edge_incidence.items()}
+        if mapped_edges != b.edge_incidence:
+            raise MatchError("无法核对选区的边连接和边界")
+    return mapping
+
+
+def _selection_mesh(data, vertices):
+    if not all(0 <= v < len(data["points"]) for v in vertices):
+        raise MatchError("选区包含失效的顶点编号")
+    ids = {v + 1: i for i, v in enumerate(vertices)}
+    faces, face_ids, edge_incidence = [], [], Counter()
+    for face_id, face in enumerate(data["faces"]):
+        row = [ids.get(v) for v in face]
+        for v, w in zip(row, row[1:] + row[:1]):
+            if v is not None and w is not None:
+                edge_incidence[(min(v, w), max(v, w))] += 1
+        if None not in row:
+            faces.append([v + 1 for v in row])
+            face_ids.append(face_id)
+
+    def crop_uv(rows):
+        if isinstance(rows, (list, tuple)) and len(rows) == len(data["faces"]):
+            return [rows[i] for i in face_ids]
+        return None
+
+    uv_channels = data.get("uv_channels")
+    region = dict(points=[data["points"][v] for v in vertices], faces=faces, uv=crop_uv(data.get("uv")))
+    if isinstance(uv_channels, dict):
+        region["uv_channels"] = {key: crop_uv(rows) for key, rows in uv_channels.items()}
+    return _Mesh(region, edge_incidence)
+
+
+def _captured_selection(data, vertices):
+    if data.get("scope") != "selection":
+        return _selection_mesh(data, vertices)
+    edges = {(v - 1, w - 1): n for v, w, n in data["edge_incidence"]}
+    return _Mesh(data, edges)
+
+
+def build_patch(source, target, mask):
+    """Try corresponding selections first, then look for the whole-model overlap."""
+    colors = {int(v) - 1: tuple(c) for v, c in source["colors"]}
+    selected = {v - 1 for v in target["selected"]}
+    copied = {v - 1 for v in source.get("selected", ())}
+    selection_only = any(mesh.get("scope") == "selection" for mesh in (source, target))
+    if (copied == colors.keys() and 3 <= len(copied) == len(selected)
+            and (selection_only or len(copied) < max(len(source["points"]), len(target["points"])))):
+        source_ids, target_ids = sorted(copied), sorted(selected)
+        try:
+            a, b = _captured_selection(source, source_ids), _captured_selection(target, target_ids)
+            local_colors = {i: colors[v] for i, v in enumerate(source_ids)}
+            mapping = _validated_mapping(a, b, local_colors, set(range(len(target_ids))), mask,
+                                         allow_geometry=False)
+            return [[target_ids[w] + 1, list(local_colors[v])] for v, w in mapping.items()]
+        except MatchError:
+            pass
+
+    if selection_only:
+        raise MatchError("选区内无法可靠确认对应关系")
+    if len(source["points"]) != len(target["points"]) or len(source["faces"]) != len(target["faces"]):
+        raise MatchError("选区无法独立对应，两个模型的顶点数或面数也不同，未粘贴")
+    mapping = _validated_mapping(_Mesh(source), _Mesh(target), colors, selected, mask)
     return [[w + 1, list(colors[v])] for v, w in mapping.items() if v in colors and w in selected]
 
 
 def run_match_operation(client, operation, clipboard=None, mask=None, channel=0):
     """Run off the UI thread; keep the last successful topology copy in the card."""
+    started = perf_counter()
+
+    def timed(response):
+        return dict(response, elapsed_seconds=perf_counter() - started)
+
     try:
         def call(action, **params):
             return client.call(action, timeout=90, connect_timeout=1, execution_timeout=85, **params)
@@ -362,20 +473,40 @@ def run_match_operation(client, operation, clipboard=None, mask=None, channel=0)
                 raise MatchError("请先复制当前通道的拓扑选区")
             if channel == -2:
                 mask = [True, True, True]
-        response = call("vertex_color_match_snapshot", source=operation == "copy", channel=channel)
+        if operation == "copy":
+            full_copy = clipboard and clipboard.get("channel", 0) == channel and clipboard.get("needs_full_copy")
+            scope = "full" if full_copy else "selection"
+            return timed(call("vertex_color_match_snapshot", source=True, channel=channel, scope=scope))
+
+        scope = clipboard.get("scope", "full")
+        has_aux = bool(clipboard.get("uv_channels"))
+        local_first = scope == "selection" or has_aux
+        response = call("vertex_color_match_snapshot", source=False, channel=channel,
+                        scope="selection" if local_first else "full", extra_maps=has_aux)
         data = response.get("data") or {}
         if not response.get("ok") or data.get("warning"):
-            return response
-        if operation == "copy":
-            return response
-        patch = build_patch(clipboard, data, mask)
+            return timed(response)
+        try:
+            patch = build_patch(clipboard, data, mask)
+        except MatchError:
+            if scope == "selection":
+                clipboard["needs_full_copy"] = True
+                raise MatchError("选区内无法可靠匹配，未粘贴。请回到源模型，对原选区再次复制（拓扑），以采集完整拓扑和辅助 Map 通道")
+            if data.get("scope") != "selection":
+                raise
+            response = call("vertex_color_match_snapshot", source=False, channel=channel,
+                            scope="full", previous_token=data["token"])
+            data = response.get("data") or {}
+            if not response.get("ok") or data.get("warning"):
+                return timed(response)
+            patch = build_patch(clipboard, data, mask)
         if not patch:
-            return {"ok": True, "data": {"warning": f"目标选区没有对应的已复制颜色，跳过 {len(data['selected'])} 个顶点"}}
+            raise MatchError(f"目标选区没有对应的已复制颜色，跳过 {len(data['selected'])} 个顶点")
         response = call("vertex_color_match_apply", token=data["token"], patch=patch, mask=mask)
         if response.get("ok") and response.get("data"):
             response["data"]["source"] = clipboard["object"]
-        return response
+        return timed(response)
     except MatchError as exc:
-        return {"ok": True, "data": {"warning": str(exc)}}
+        return timed({"ok": True, "data": {"warning": str(exc)}})
     except Exception as exc:
-        return {"ok": False, "error": str(exc)}
+        return timed({"ok": False, "error": str(exc)})

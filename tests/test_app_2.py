@@ -34,6 +34,7 @@ w = MainWindow()
 pump()
 maya = sorted(p.id for p in w._all_plugins if p.dcc == "maya")
 mx = sorted(p.id for p in w._all_plugins if p.dcc == "max")
+blender = {p.id for p in w._all_plugins if p.dcc == "blender"}
 check("标题", w.windowTitle().startswith("Qz Tools"), w.windowTitle())
 # auto_setup 是自动启动安装卡片（2026-10-19 加），
 # 两边各一份 —— 逻辑同构但 UI 各写各的，不是同一份代码
@@ -41,13 +42,13 @@ check("标题", w.windowTitle().startswith("Qz Tools"), w.windowTitle())
 #   （原先只有 max 侧有，这次同步过去了）
 # 2026-11-02 加了 rename_tool（批量重命名卡片）
 check("扫到 maya 插件", maya == ["auto_setup",
-                                "fbx_to_blender", "fbx_to_max", "js_anim_tools",
+                                "fbx_to_blender", "fbx_to_max", "js_anim_tools", "local_mirror",
                                 "ping", "reload", "rename_tool", "skin_weights"], maya)
-check("扫到 max 插件", mx == ["auto_setup", "fbx_to_maya",
+check("扫到 max 插件", mx == ["auto_setup", "display_settings", "fbx_to_maya", "local_mirror",
                               "ping", "reload", "rename_tool", "rigging_toolbox",
                               "skin_weights", "vertex_color"], mx)
-check("扫到 Blender 插件", {p.id for p in w._all_plugins if p.dcc == "blender"}
-      == {"auto_setup", "fbx_to_maya", "ping", "reload", "rename_tool", "skin_weights"})
+check("扫到 Blender 插件", blender
+      == {"auto_setup", "fbx_to_maya", "local_mirror", "ping", "reload", "rename_tool", "skin_weights"})
 check("复合键无歧义", len({p.key for p in w._all_plugins}) == len(w._all_plugins))
 
 # 2 activity 切换
@@ -82,7 +83,7 @@ labels = [tree.topLevelItem(i).text(0) for i in range(top)]
 check("树有三个平级分支", len(labels) == 3, labels)
 check("maya 分支", any("maya" in s.lower() for s in labels), labels)
 check("max 分支", any("max" in s.lower() for s in labels), labels)
-check("Blender 分支", "Blender (6)" in labels, labels)
+check("Blender 分支", f"Blender ({len(blender)})" in labels, labels)
 
 # 5 同名插件可同时打开（核心验证）
 rename_maya = next(p for p in w._all_plugins if p.key == ("maya", "rename_tool"))

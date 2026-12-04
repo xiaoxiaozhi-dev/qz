@@ -110,6 +110,9 @@ class RiggingToolboxWidget(QtWidgets.QWidget, BasePluginWidget):
                     if report.get('pose') == 'last':
                         message = '{}：已应用上次姿势{}，共 {} 个骨骼。'.format(
                             report['mesh'], '（仅局部旋转）' if report.get('rotation_only') else '', report['bones'])
+                        if 'cached_unmatched' in report:
+                            message += '上次姿势未匹配 {} 个，当前骨架未匹配 {} 个。'.format(
+                                report['cached_unmatched'], report['current_unmatched'])
                     elif not report.get('changed', True):
                         message = report['mesh'] + '：已在绑定姿势，未更新姿势缓存。'
                     else:

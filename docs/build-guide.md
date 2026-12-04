@@ -13,7 +13,7 @@ build.bat
 
 ## 版本
 
-`version.json` 是唯一产品版本源，窗口标题、设置页、发布清单和更新包名称均读取它。本轮保持既有 0.1.0，不自动增加版本号。
+`version.json` 是唯一产品版本源，窗口标题、设置页、发布清单和更新包名称均读取它。构建沿用文件中记录的版本号。
 
 ```powershell
 .venv/Scripts/python.exe -B tools/set_version.py

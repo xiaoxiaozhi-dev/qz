@@ -1,7 +1,7 @@
 """Maya 主线程蒙皮读写。不依赖 NumPy，不解除绑定，不改 blendWeights。"""
 
 from array import array
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import math
 from pathlib import Path
 import struct
@@ -14,7 +14,6 @@ from maya_bridge import register_action
 BLOCK_VALUES = 262144
 VERIFY_AFTER_WRITE = False  # 仅开发调试时开启；正常成功写入不重复读取权重。
 _JOBS = {}
-_ISSUE_JOBS = {}  # 完整问题顶点编号留在 Maya 内存，不依赖已删除的交换文件。
 
 
 @contextmanager
@@ -240,196 +239,13 @@ def _ranges(shape, ids):
     return result
 
 
-def _issue_identity(mesh):
-    counts, indices = mesh.om.MFnMesh(mesh.path).getVertices()
-    return (mesh.cmds.ls(mesh.shape, uuid=True)[0], mesh.cmds.ls(mesh.skin, uuid=True)[0],
-            mesh.vertices, tuple(counts), tuple(indices))
-
-
-def _remember_issues(job, patches):
-    entries = {entry['index']: entry for entry in job['meshes']}
-    if (len(patches or []) != len(entries)
-            or {p['index'] for p in patches} != set(entries)):
-        raise ValueError("问题顶点对象集合不完整，请重新检测")
-    targets = []
-    for patch in patches:
-        count = patch['invalid_count']
-        if type(count) is not int or count < 0:
-            raise ValueError("问题顶点数量错误")
-        entry = entries[patch['index']]
-        mesh = entry['handle']
-        path = job['directory'] / f'mesh-{patch["index"]}.issues'
-        if path.stat().st_size != count * 4:
-            raise ValueError("问题顶点文件长度错误")
-        with path.open('rb') as file:
-            ids = list(_read(file, count, 'I'))
-        if ids != sorted(set(ids)) or any(v >= mesh.vertices for v in ids):
-            raise ValueError("问题顶点编号错误")
-        if ids:
-            targets.append(dict(mesh=mesh.shape, identity=_issue_identity(mesh), ids=ids))
-    token = uuid.uuid4().hex
-    # 限制旧卡片/关闭未释放的检测记录数量。
-    while len(_ISSUE_JOBS) >= 16:
-        del _ISSUE_JOBS[next(iter(_ISSUE_JOBS))]
-    _ISSUE_JOBS[token] = dict(created=time.monotonic(), targets=targets)
-    return {'issue_token': token}
-
-
-def _resolve_issue_mesh(target, cmds):
-    names = cmds.ls(target['identity'][0], long=True) or []
-    if len(names) != 1:
-        raise ValueError("检测对象已删除或替换，请重新检测")
-    mesh = _Mesh(names[0])
-    if _issue_identity(mesh) != target['identity']:
-        raise ValueError("模型拓扑或蒙皮已改变，请重新检测")
-    return mesh
-
-
-def _invalid_issue_ids(mesh, ids):
-    invalid = []
-    for start in range(0, len(ids), mesh.batch_size):
-        batch = ids[start:start + mesh.batch_size]
-        weights = mesh.read(batch)
-        for row, vertex in enumerate(batch):
-            values = weights[row * mesh.width:(row + 1) * mesh.width]
-            if (any(not math.isfinite(w) or w < 0 for w in values)
-                    or not any(w > 0 for w in values)):
-                invalid.append(vertex)
-    return invalid
-
-
-def _redistribute_negative(values):
-    """负项清零，从现有正项等额扣减；小项扣尽后继续分摊，不量化。"""
-    if any(not math.isfinite(w) for w in values) or not any(w > 0 for w in values):
-        return None
-    if not any(w < 0 for w in values):
-        return None
+@contextmanager
+def _cleanup_undo(cmds):
+    cmds.undoInfo(openChunk=True, chunkName="QzCleanAndNormalizeSkinWeights")
     try:
-        total = math.fsum(values)
-        if total <= 0:
-            return None  # 无法保持总和且生成有效权重，交给锤式修复。
-        active = [i for i, w in enumerate(values) if w > 0]
-        result = [0.0] * len(values)
-        while active:
-            if len(active) == 1:
-                result[active[0]] = total
-                return result
-            # 每轮由原总和计算余额，避免反复扣减累计误差。
-            share = math.fsum([values[i] for i in active] + [-total]) / len(active)
-            survivors = [i for i in active if values[i] > share]
-            if len(survivors) == len(active):
-                for i in active:
-                    result[i] = values[i] - share
-                # 双精度舍入余量交给最大项，原本为零的影响不参与。
-                largest = max(active, key=lambda i: result[i])
-                result[largest] += total - math.fsum(result)
-                return result
-            active = survivors
-    except OverflowError:
-        return None
-    return None
-
-
-def _operate_negative(meshes, errors, token, cmds):
-    attempted, repaired, remaining, unverified = 0, 0, 0, 0
-    cmds.undoInfo(openChunk=True, chunkName='QzRepairNegativeSkinWeights')
-    try:
-        for mesh, ids in meshes:
-            settings = None
-            try:
-                names = [p.fullPathName() for p in mesh.influences]
-                try:
-                    for start in range(0, len(ids), mesh.batch_size):
-                        batch = ids[start:start + mesh.batch_size]
-                        weights = mesh.read(batch)
-                        for row, vertex in enumerate(batch):
-                            values = weights[row * mesh.width:(row + 1) * mesh.width]
-                            if (all(math.isfinite(w) and w >= 0 for w in values)
-                                    and any(w > 0 for w in values)):
-                                continue  # 已手工修好的点不再修改。
-                            fixed = _redistribute_negative(values)
-                            if fixed is None:
-                                remaining += 1  # 交由独立的锤式按钮处理，不自动修改。
-                                continue
-                            if settings is None:
-                                settings = mesh.settings()
-                                mesh.set_settings(settings)
-                            attempted += 1
-                            try:
-                                # 原生命令支持 Undo；显式目标，不选择或查询邻居。
-                                cmds.skinPercent(mesh.skin, f'{mesh.shape}.vtx[{vertex}]',
-                                                 transformValue=list(zip(names, fixed)), normalize=False)
-                            except Exception:
-                                unverified += 1
-                                raise
-                            repaired += 1
-                finally:
-                    if settings is not None:
-                        mesh.set_settings(settings, restore=True)
-            except Exception as exc:
-                errors.append(dict(mesh=mesh.shape,
-                                   error=f"负权重修复未完成，可能已有部分修改，可撤销后重新检测：{exc}"))
+        yield
     finally:
-        try:
-            cmds.undoInfo(closeChunk=True)
-        finally:
-            _ISSUE_JOBS.pop(token, None)
-    return dict(count=repaired, attempted=attempted, remaining=remaining,
-                unverified=unverified, errors=errors)
-
-
-def _operate_issues(op, token, cmds):
-    job = _ISSUE_JOBS.get(token)
-    if job is None:
-        raise ValueError("问题顶点记录不存在或已过期，请重新检测")
-    errors, selection, meshes = [], [], []
-    for target in job['targets']:
-        try:
-            mesh = _resolve_issue_mesh(target, cmds)
-            meshes.append((mesh, target['ids']))
-            selection.extend(_ranges(mesh.shape, target['ids']))
-        except Exception as exc:
-            errors.append(dict(mesh=target['mesh'], error=str(exc)))
-    if op == 'select_issues':
-        if selection:
-            cmds.select(selection, replace=True)
-        return dict(count=sum(len(ids) for _, ids in meshes), errors=errors)
-    if op == 'fix_negative':
-        return _operate_negative(meshes, errors, token, cmds)
-    from maya import mel
-    attempted, repaired, remaining, unverified = 0, 0, 0, 0
-    previous = cmds.ls(selection=True, long=True) or []
-    cmds.undoInfo(openChunk=True, chunkName='QzHammerProblemSkinWeights')
-    try:
-        for mesh, ids in meshes:
-            active = []
-            try:
-                # 只锤仍有数值异常的已检测顶点，手工修好的顶点不再改写。
-                active = _invalid_issue_ids(mesh, ids)
-                if not active:
-                    continue
-                cmds.select(_ranges(mesh.shape, active), replace=True)
-                attempted += len(active)
-                mel.eval('weightHammerVerts;')
-                left = _invalid_issue_ids(mesh, active)
-                remaining += len(left)
-                repaired += len(active) - len(left)
-            except Exception as exc:
-                unverified += len(active)
-                errors.append(dict(mesh=mesh.shape,
-                                   error=f"锤式修复未完成，可能已有部分修改，请重新检测：{exc}"))
-    finally:
-        try:
-            if previous:
-                cmds.select(previous, replace=True)
-            else:
-                cmds.select(clear=True)
-        finally:
-            cmds.undoInfo(closeChunk=True)
-        # 修复可能部分完成，禁止重复消费旧检测结果。
-        _ISSUE_JOBS.pop(token, None)
-    return dict(count=repaired, attempted=attempted, remaining=remaining,
-                unverified=unverified, errors=errors)
+        cmds.undoInfo(closeChunk=True)
 
 
 @register_action("skin_weights")
@@ -449,40 +265,37 @@ def _skin_weights(op, directory, token, patches, threshold, timings):
     for old in list(_JOBS):
         if time.monotonic() - _JOBS[old]["created"] > 1800:
             del _JOBS[old]
-    for old in list(_ISSUE_JOBS):
-        if time.monotonic() - _ISSUE_JOBS[old]['created'] > 1800:
-            del _ISSUE_JOBS[old]
-    if op in ('select_issues', 'fix_negative', 'hammer_issues'):
-        return _operate_issues(op, token, cmds)
-    if op == 'remember_issues':
-        if token not in _JOBS:
-            raise ValueError("蒙皮任务不存在或已过期，请重新检测")
-        return _remember_issues(_JOBS[token], patches)
-    if op == "snapshot":
+    if op in ("snapshot", "clean_snapshot"):
         path = Path(directory).resolve()
         if not path.is_dir() or not path.name.startswith("qz-skin-"):
             raise ValueError("无效的蒙皮任务临时目录")
         shapes, errors = _selected_meshes(cmds)
         entries, public = [], []
-        for shape in shapes:
-            try:
-                mesh = _timed(timings, "maya_read", _Mesh, shape)
-                index = len(entries)
-                file = _timed(timings, "maya_file_write", (path / f"mesh-{index}.weights").open, "wb")
+        clean = op == "clean_snapshot"
+        with _cleanup_undo(cmds) if clean else nullcontext():
+            for shape in shapes:
                 try:
-                    for start in range(0, mesh.vertices, mesh.batch_size):
-                        ids = list(range(start, min(mesh.vertices, start + mesh.batch_size)))
-                        weights = _timed(timings, "maya_read", mesh.read, ids)
-                        _write_snapshot(file, weights, timings)
-                finally:
-                    _timed(timings, "maya_file_write", file.close)
-                # 固定操作开始时的 Maya 目标，不随当前选择变化重新解析。
-                entry = {"index": index, "mesh": shape, "handle": mesh}
-                entries.append(entry)
-                public.append({"index": index, "mesh": shape, "vertices": mesh.vertices,
-                               "influences": mesh.width})
-            except Exception as exc:
-                errors.append({"mesh": shape, "error": str(exc)})
+                    mesh = _timed(timings, "maya_read", _Mesh, shape)
+                    if clean:
+                        with _stage(timings, "maya_cleanup"):
+                            cmds.skinPercent(mesh.skin, shape + ".vtx[*]", pruneWeights=0., normalize=False)
+                            cmds.skinCluster(mesh.skin, edit=True, forceNormalizeWeights=True)
+                    index = len(entries)
+                    file = _timed(timings, "maya_file_write", (path / f"mesh-{index}.weights").open, "wb")
+                    try:
+                        for start in range(0, mesh.vertices, mesh.batch_size):
+                            ids = list(range(start, min(mesh.vertices, start + mesh.batch_size)))
+                            weights = _timed(timings, "maya_read", mesh.read, ids)
+                            _write_snapshot(file, weights, timings)
+                    finally:
+                        _timed(timings, "maya_file_write", file.close)
+                    # 固定操作开始时的 Maya 目标，不随当前选择变化重新解析。
+                    entry = {"index": index, "mesh": shape, "handle": mesh}
+                    entries.append(entry)
+                    public.append({"index": index, "mesh": shape, "vertices": mesh.vertices,
+                                   "influences": mesh.width})
+                except Exception as exc:
+                    errors.append({"mesh": shape, "error": str(exc)})
         if not entries:
             return {"count": 0, "meshes": [], "errors": errors,
                     "warning": "未选中可处理的蒙皮网格"}

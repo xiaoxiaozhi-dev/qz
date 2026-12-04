@@ -19,6 +19,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 from PySide6 import QtCore, QtTest, QtWidgets
+from blender_actions._skin_weight_ops import _match_bones
 from blender_actions import skin_weights as blender_action
 from ui.plugin_loader import scan
 from ui.plugin_widget import apply_plugin_style
@@ -37,6 +38,7 @@ class Client:
     def __init__(self):
         self.jobs = {}
         self.calls = []
+        self.clipboard_modes = []
 
     def call(self, action, timeout=4, connect_timeout=1, *, op, token, **options):
         assert action == "skin_weights_blender", action
@@ -44,6 +46,8 @@ class Client:
             return dict(ok=True, data=dict(state="done", data=self.jobs.pop(token)))
         operation = options["operation"]
         self.calls.append((operation, options.get("meshes", []), threading.current_thread()))
+        if "clipboard_mode" in options:
+            self.clipboard_modes.append((operation, options["clipboard_mode"]))
         prefix = Path(options["directory"]) / "mesh-0"
         data = dict(errors=[], reports=[], selection_changed=False, selected_vertices=0)
         if operation == "context":
@@ -69,6 +73,25 @@ class Client:
             entry, = options["meshes"]
             data["reports"] = [dict(name=entry["name"], vertices=entry["vertices"],
                                     transfer_mode=entry["transfer_mode"], direct_vertices=2, interpolated_vertices=1)]
+        elif operation == "clipboard_copy":
+            data = dict(name="Mesh", vertices=2, triangles=0, clipboard_mode=options["clipboard_mode"])
+        elif operation == "clipboard_map":
+            np.array([0, 2, 3], dtype="<u4").tofile(prefix.with_suffix(".offsets"))
+            np.array([0, 1, 1], dtype="<u4").tofile(prefix.with_suffix(".cols"))
+            np.array([.6, .4, 1.], dtype="<f8").tofile(prefix.with_suffix(".values"))
+            np.zeros(2, dtype="<f8").tofile(prefix.with_suffix(".dq"))
+            np.array([[0, 0, 0]], dtype="<u4").tofile(prefix.with_suffix(".match_ids"))
+            np.array([[1, 0, 0]], dtype="<f8").tofile(prefix.with_suffix(".match_factors"))
+            data = dict(index=0, name="Mesh", vertices=2, target_vertices=1, influences=2, nonzero=3,
+                        bones=[dict(index=0, name="A"), dict(index=1, name="B")],
+                        surface_vertices=0, point_vertices=1, clipboard_mode=options["clipboard_mode"])
+        elif operation == "clipboard_apply":
+            entry, = options["meshes"]
+            np.testing.assert_array_equal(np.fromfile(prefix.with_suffix(".values"), dtype="<f8"), [.6, .4])
+            assert len(entry["copied_bones"]) == 2
+            assert entry["clipboard_mode"] == options["clipboard_mode"]
+            data = dict(name="Mesh", vertices=entry["vertices"], surface_vertices=0, point_vertices=1,
+                        clipboard_mode=options["clipboard_mode"])
         else:
             data["count"] = sum(entry["count"] for entry in options["meshes"])
         self.jobs[token] = data
@@ -135,15 +158,34 @@ class BlenderSkinWeightsTests(unittest.TestCase):
         self.assertEqual(card.inf_lab.text(), "2")
         click(card.export_btn)
         self.assertEqual(card.inf_lab.text(), "2")
+        self.assertEqual(card.clipboard_mode_cbox.currentData(), "bind")
+        self.assertEqual(card.clipboard_mode_cbox.currentText(), "蒙皮姿势")
+        click(card.copy_btn)
+        self.assertEqual(card.inf_lab.text(), "2")
+        click(card.paste_btn)
+        self.assertEqual(card.inf_lab.text(), "需重新检测")
+        card.clipboard_mode_cbox.setFocus()
+        QtTest.QTest.keyClick(card.clipboard_mode_cbox, QtCore.Qt.Key_Down)
+        self.assertEqual(card.clipboard_mode_cbox.currentData(), "current")
+        click(card.copy_btn)
+        click(card.paste_btn)
         card.import_mode_cbox.setCurrentIndex(1)
         click(card.import_btn)
         self.assertEqual(card.inf_lab.text(), "需重新检测")
         self.assertEqual([entry[0] for entry in self.client.calls],
                          ["snapshot", "snapshot", "select_excess", "snapshot", "limit",
-                          "export", "context", "map", "import"])
+                          "export", "clipboard_copy", "clipboard_map", "clipboard_apply",
+                          "clipboard_copy", "clipboard_map", "clipboard_apply",
+                          "context", "map", "import"])
         self.assertTrue(all(thread is not threading.main_thread() for _, _, thread in self.client.calls))
         self.assertEqual(self.client.calls[-1][1][0]["transfer_mode"], "closest_point")
         self.assertTrue(any("表面插值 1" in message for message in log.messages))
+        self.assertTrue(any("已复制 2 个选区顶点" in message for message in log.messages))
+        self.assertTrue(any("已粘贴 1 个选区顶点" in message for message in log.messages))
+        self.assertEqual(self.client.clipboard_modes,
+                         [(action, mode) for mode in ("bind", "current")
+                          for action in ("clipboard_copy", "clipboard_map", "clipboard_apply")])
+        self.assertTrue(any("匹配位置：当前姿势" in message for message in log.messages))
 
     def test_full_archive_precision_and_rejection_before_mapping(self):
         exported = OPERATIONS["run_operation"](self.client, "export_file", threshold=1)
@@ -195,6 +237,15 @@ class BlenderSkinWeightsTests(unittest.TestCase):
             self.assertIsNone(callback())
             run.assert_called_once_with("import", scene=7, directory=str(self.directory))
             self.assertEqual(request("status", token), {"state": "done", "data": {}})
+
+    def test_clipboard_treats_blender_bone_names_as_literal(self):
+        rig = SimpleNamespace(data=SimpleNamespace(bones=[
+            SimpleNamespace(name=name, use_deform=True) for name in ("Rig|Arm:Twist", "Twist")
+        ]))
+        self.assertEqual(_match_bones(rig, ["Rig|Arm:Twist"], file_names=False), ["Rig|Arm:Twist"])
+        self.assertEqual(_match_bones(rig, ["Rig|Arm:Twist"]), ["Twist"])
+        with self.assertRaisesRegex(ValueError, "缺少源选区骨骼"):
+            _match_bones(rig, ["Other:Twist"], file_names=False)
 
 
 if __name__ == "__main__":

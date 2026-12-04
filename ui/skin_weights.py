@@ -65,7 +65,6 @@ def _process_snapshot(directory, meshes, operation, threshold, mode, timings):
         block_rows = max(1, min(2048, BLOCK_VALUES // influences))
         with _file(source, "rb", timings, "host_file_read") as src, \
                 _file(directory / f"mesh-{index}.ids", "wb", timings, "host_file_write") as ids_file, \
-                _file(directory / f"mesh-{index}.issues", "wb", timings, "host_file_write") as issues_file, \
                 _file(directory / f"mesh-{index}.cols", "wb", timings, "host_file_write") as cols_file, \
                 _file(directory / f"mesh-{index}.values", "wb", timings, "host_file_write") as values_file:
             for start in range(0, vertices, block_rows):
@@ -76,8 +75,6 @@ def _process_snapshot(directory, meshes, operation, threshold, mode, timings):
                 counts = np.count_nonzero(weights > 0, axis=1)
                 zero = (counts == 0) & finite & ~negative
                 valid = finite & ~negative & ~zero
-                if operation == "check" and (~valid).any():
-                    _timed(timings, "host_file_write", (np.flatnonzero(~valid) + start).astype("<u4").tofile, issues_file)
                 for reason, mask in (("非有限数", ~finite), ("负权重", negative), ("全零", zero)):
                     number = int(mask.sum())
                     if number:
@@ -159,16 +156,11 @@ def _call(client, timings, **params):
     return response
 
 
-def run_operation(client, operation, threshold=4, mode=0, issue_token=None):
+def run_operation(client, operation, threshold=4, mode=0, *, clean=False):
     """总耗时包含释放任务及临时文件清理，分段互不重复累计。"""
     started, timings = time.perf_counter(), {}
     try:
-        if operation in ("select_issues", "fix_negative", "hammer_issues"):
-            if not issue_token:
-                raise ValueError("请先检测问题顶点")
-            response = _call(client, timings, timeout=300, op=operation, token=issue_token)
-        else:
-            response = _run_operation(client, operation, threshold, mode, timings)
+        response = _run_operation(client, operation, threshold, mode, timings, clean)
     except Exception as exc:
         response = {"ok": False, "error": str(exc)}
     elapsed = time.perf_counter() - started
@@ -181,12 +173,14 @@ def run_operation(client, operation, threshold=4, mode=0, issue_token=None):
     return response
 
 
-def _run_operation(client, operation, threshold, mode, timings):
+def _run_operation(client, operation, threshold, mode, timings, clean):
     """后台任务入口。TemporaryDirectory 仅用于进程间交换，不是用户导入导出。"""
+    clean = clean and operation == "check"
     token = None
     with tempfile.TemporaryDirectory(prefix="qz-skin-", ignore_cleanup_errors=True) as directory:
         try:
-            response = _call(client, timings, timeout=300, op="snapshot", directory=directory)
+            response = _call(client, timings, timeout=300, op="clean_snapshot" if clean else "snapshot",
+                             directory=directory)
             if not response.get("ok"):
                 return response
             snapshot = response["data"]
@@ -216,20 +210,13 @@ def _run_operation(client, operation, threshold, mode, timings):
                         report["excess_after"] = None
                         report["status"] = "未应用，需重新检测"
             invalid = sum(r["invalid_vertices"] for r in reports)
-            issue_token = None
-            if operation == "check" and invalid:
-                remembered = _call(client, timings, timeout=300, op="remember_issues",
-                                   token=token, patches=patches)
-                if not remembered.get("ok"):
-                    return remembered
-                issue_token = remembered["data"]["issue_token"]
             result = dict(count=(sum(r["valid_vertices"] for r in reports)
                                  if operation == "check" else applied),
                           mesh_count=len(reports), operation=operation,
                           max_influences=(None if errors else max(r["max_after"] for r in reports)),
                           invalid_vertices=invalid, reports=reports, errors=errors)
             if operation == "check":
-                result["issue_token"] = issue_token
+                result["cleaned_meshes"] = len(meshes) if clean else 0
             if invalid or errors:
                 result["warning"] = f"异常顶点 {invalid} 个；失败对象 {len(errors)} 个，详见统计与示例"
             return {"ok": True, "data": result}
@@ -247,26 +234,10 @@ def format_log_messages(response):
     """仅产生中文日志文字及级别；实际日志控件仍由 UI 线程统一写入。"""
     data = response.get("data", {}) if response.get("ok") else response
     operation = data.get("operation", "check")
-    label = {"check": "检测", "select_excess": "选择", "limit": "修改",
-             "select_issues": "选择问题顶点", "fix_negative": "修复负权重顶点", "hammer_issues": "锤式修复"}.get(operation, "操作")
+    label = {"check": "检测", "select_excess": "选择", "limit": "修改"}.get(operation, "操作")
     messages = []
     if not response.get("ok"):
         messages.append(("error", f'{label}失败：{response.get("error", "未知错误")}'))
-    elif operation in ("select_issues", "fix_negative", "hammer_issues"):
-        errors = data.get("errors", [])
-        status = "部分完成" if errors or data.get('remaining', 0) else "完成"
-        if operation == "select_issues":
-            text = f'{label}{status}：选中 {data.get("count", 0)} 个问题顶点'
-        else:
-            text = (f'{label}{status}：尝试 {data.get("attempted", 0)} 个顶点，'
-                    f'修复 {data.get("count", 0)} 个，仍异常 {data.get("remaining", 0)} 个；'
-                    '请重新检测以更新整体统计')
-            if data.get('unverified'):
-                text += f'；另有 {data["unverified"]} 个顶点未能确认修复结果'
-        if operation == "fix_negative" and data.get("remaining"):
-            text += '；未修复项包含全零、非有限值或无法保持总和的权重，可重新检测后使用锤式修复'
-        messages.append(("warn" if operation == "fix_negative" and data.get("remaining") else "info", text + "。"))
-        messages.extend(("error", f'{error.get("mesh", "未知对象")}：{error["error"]}') for error in errors)
     else:
         reports, errors = data.get("reports", []), data.get("errors", [])
         models = sum(r.get("max_after") is not None for r in reports)
@@ -277,6 +248,8 @@ def format_log_messages(response):
         text = f"{label}{status}：处理 {models} 个模型，扫描 {vertices} 个顶点"
         if operation == "check":
             text += f"，超限 {excess} 个，异常 {invalid} 个"
+            if data.get("cleaned_meshes"):
+                text += f"；{data['cleaned_meshes']} 个网格已清理负权重并强制归一化"
         elif operation == "select_excess":
             text += f'，选中 {data.get("count", 0)} 个超限顶点，异常 {invalid} 个'
         else:

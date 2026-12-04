@@ -12,7 +12,7 @@ Maya · 连接测试
    那是 Max 端「socket 线程 → 队列 → 主线程 worker」链路正确的铁证）。
 """
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtWidgets
 from ui.plugin_widget import BasePluginWidget, set_role
 
 

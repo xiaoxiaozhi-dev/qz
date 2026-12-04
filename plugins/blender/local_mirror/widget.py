@@ -1,0 +1,5 @@
+from ui.local_mirror import create_widget as _create_widget
+
+
+def create_widget(client, log, parent=None):
+    return _create_widget(client, log, parent, dcc="blender")

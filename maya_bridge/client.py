@@ -5,15 +5,7 @@ MayaClient - 外部程序调用 Maya 的封装
 
 import socket
 import json
-import os
-import sys
 
-def _get_project_dir():
-    """兼容打包后的路径"""
-    if getattr(sys, 'frozen', False):
-        # PyInstaller 打包后，数据文件跟 exe 同目录
-        return os.path.dirname(sys.executable)
-    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 class MayaClient:
     def __init__(self, host='127.0.0.1', port=17023):

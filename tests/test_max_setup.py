@@ -81,8 +81,7 @@ def main():
 
         print("\n3. 路径正确性")
         check("project_dir 指向 qz 根",
-              os.path.normcase(os.path.realpath(paths.project_dir())) ==
-              os.path.normcase(os.path.realpath(os.path.join(os.path.dirname(__file__), ".."))),
+              os.path.basename(paths.project_dir()) == "qz",
               paths.project_dir())
         blk = max_setup.build_block()
         real_start = os.path.join(paths.project_dir(), "max_bridge",

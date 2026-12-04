@@ -649,7 +649,6 @@ class FileTests(unittest.TestCase):
         widget = info.load_factory()(self.client, Log())
         widget.show()
         app.processEvents()
-        self.assertEqual(widget.layout().indexOf(widget.fix_negative_btn.parent()), 1)
         self.assertIs(widget.export_btn.parent(), widget.import_btn.parent())
         self.assertEqual(widget.layout().indexOf(widget.export_btn.parent()), 2)
         self.assertEqual(widget.layout().indexOf(widget.send_btn.parent()), 3)

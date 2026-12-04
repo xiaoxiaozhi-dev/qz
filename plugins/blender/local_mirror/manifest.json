@@ -1,0 +1,7 @@
+{
+  "id": "local_mirror",
+  "name": "模型顶点镜像",
+  "dcc": "blender",
+  "icon": "",
+  "widget_factory": "widget.create_widget"
+}

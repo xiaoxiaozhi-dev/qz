@@ -64,10 +64,14 @@ def mixed_panel(triangles=False, mixed=False, seed=1):
     return faces,rows
 
 
-def synthetic_mixed_panel():
-    faces, rows = mixed_panel(triangles=True, mixed=True, seed=1)
-    return dict(faces=faces, starts=[ring_edges(rows[1]), ring_edges(rows[2])],
-                end=row_edges(rows[-1]), rows=[rows[1:], rows[2:]])
+def mixed_panel_regression():
+    faces, rows = tube(length=10, width=12, triangles=True, mixed=True, seed=1)
+    for index in range(6, len(rows)):
+        trim = index - 6
+        rows[index] = rows[index][trim:11 - trim]
+    used = {vertex for row in rows for vertex in row}
+    faces = [face for face in faces if all(vertex in used for vertex in face)]
+    return faces, (rows[1:], rows[4:])
 
 
 class TopologyRuntime(Runtime):
@@ -126,11 +130,10 @@ class TopologyTests(unittest.TestCase):
                     self.assertEqual(result['rows'],len(expected))
                     self.assertEqual(result['values'],{v:i/float(len(expected)-1) for i,row in enumerate(expected) for v in row})
 
-    def test_synthetic_panel_mixed_rows_and_partial_endpoint_rejection(self):
-        fixture=synthetic_mixed_panel()
-        faces=fixture['faces']
-        for first,rows in zip(fixture['starts'],fixture['rows']):
-            last=fixture['end']
+    def test_mixed_panel_rows_and_partial_endpoint_rejection(self):
+        faces, row_ranges = mixed_panel_regression()
+        for rows in row_ranges:
+            first, last = ring_edges(rows[0]), row_edges(rows[-1])
             for reverse in (False,True):
                 result=row_weights(faces,last if reverse else first,first if reverse else last)
                 expected=list(reversed(rows)) if reverse else rows
@@ -138,11 +141,13 @@ class TopologyTests(unittest.TestCase):
             for a,b in ((first[:-1],last),(first,last[:-1])):
                 with self.assertRaises(ValueError): row_weights(faces,a,b)
 
-    def test_reference_resolves_every_mixed_panel_open_end_seed_and_triangle_row(self):
-        fixture=synthetic_mixed_panel()
-        for reference in fixture['starts']:
-            for seed in fixture['end']:
-                self.assertEqual(set(complete_row_from_reference(fixture['faces'],seed,reference)),set(fixture['end']))
+    def test_reference_resolves_every_open_end_seed_and_triangle_row(self):
+        faces, row_ranges = mixed_panel_regression()
+        for panel_rows in row_ranges:
+            reference = ring_edges(panel_rows[0])
+            expected = row_edges(panel_rows[-1])
+            for seed in expected:
+                self.assertEqual(set(complete_row_from_reference(faces, seed, reference)), set(expected))
         faces,rows=strip(triangles=True)
         for index in (0,3,6):
             reference=row_edges(rows[6 if index==0 else 0])

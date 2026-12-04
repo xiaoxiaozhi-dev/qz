@@ -10,6 +10,9 @@ from blender_actions import _skin_weight_geometry as geo
 from blender_actions.skin_transfer_maya import _fbx_name
 
 
+TRANSFER_MAX_VALUES = 16_777_216
+
+
 def _result(mesh, error):
     return dict(mesh=mesh, error=str(error), status="skipped" if isinstance(error, ValueError) else "failed")
 
@@ -46,22 +49,26 @@ def _deform_bones(rig):
     return [bone for bone in rig.data.bones if bone.use_deform]
 
 
-def _match_bones(rig, names):
+def _match_bones(rig, names, *, file_names=True):
     candidates = defaultdict(set)
     for bone in _deform_bones(rig):
         candidates[bone.name].add(bone.name)
         candidates[_fbx_name(bone.name)].add(bone.name)
     matches = []
+    label = "文件骨骼" if file_names else "源选区骨骼"
     for name in names:
-        short = name.rsplit("|", 1)[-1]
-        found = candidates[short] | candidates[short.rsplit(":", 1)[-1]]
+        if file_names:
+            short = name.rsplit("|", 1)[-1]
+            found = candidates[short] | candidates[short.rsplit(":", 1)[-1]]
+        else:
+            found = candidates[name]
         if not found:
-            raise ValueError(f"目标骨架缺少文件骨骼：{name}")
+            raise ValueError(f"目标骨架缺少{label}：{name}")
         if len(found) != 1:
-            raise ValueError(f"无法唯一匹配文件骨骼 {name}：" + "、".join(sorted(found)))
+            raise ValueError(f"无法唯一匹配{label} {name}：" + "、".join(sorted(found)))
         matches.append(next(iter(found)))
     if not matches or len(set(matches)) != len(matches):
-        raise ValueError("文件骨骼无法与目标骨骼逐一对应")
+        raise ValueError(f"{label}无法与目标骨骼逐一对应")
     return matches
 
 
@@ -101,7 +108,7 @@ def _prefix(directory, entry):
     return directory / f"mesh-{index}"
 
 
-def _capture(obj, bone_names, prefix):
+def _capture(obj, bone_names, prefix, *, direct_transfer=False):
     columns = {group.index: column for column, name in enumerate(bone_names)
                if (group := obj.vertex_groups.get(name)) is not None}
     width = len(bone_names)
@@ -116,7 +123,35 @@ def _capture(obj, bone_names, prefix):
                     column = columns.get(item.group)
                     if column is not None:
                         weights[row * width + column] = item.weight
+                if direct_transfer:
+                    values = weights[row * width:(row + 1) * width]
+                    if not any(values) or not all(isfinite(value) and 0. <= value <= 1. for value in values):
+                        raise ValueError(f"顶点 {vertex.index} 包含全零、非有限或超出 0～1 范围的权重")
             geo.write_values(stream, weights)
+
+
+def _send_export(context, directory):
+    layer = context.view_layer
+    obj = layer.objects.active
+    selected = [item for item in layer.objects
+                if item is not None and item.type == "MESH" and item.select_get(view_layer=layer)]
+    if context.mode != "OBJECT" or len(selected) != 1 or obj != selected[0]:
+        raise ValueError("请在 Blender 物体模式下激活并且只选择一张源蒙皮网格")
+    _check_mesh(obj)
+    skin, rig = _binding(context.scene, obj)
+    _linear(skin)
+    if not skin.show_viewport:
+        raise ValueError("源骨架修改器未启用")
+    memberships = {item.group for vertex in obj.data.vertices for item in vertex.groups if item.weight != 0.}
+    names = [bone.name for bone in _deform_bones(rig)
+             if (group := obj.vertex_groups.get(bone.name)) is not None and group.index in memberships]
+    vertices = len(obj.data.vertices)
+    if not names:
+        raise ValueError("源网格没有有效的变形骨骼权重")
+    if vertices * len(names) > TRANSFER_MAX_VALUES:
+        raise ValueError("源密集权重超过 128 MiB 直传上限")
+    _capture(obj, names, directory / "mesh-0", direct_transfer=True)
+    return dict(mesh=obj.name, name=obj.name, vertices=vertices, bone_names=names, skinning_method=0)
 
 
 def _snapshot(context, operation, directory):
@@ -390,6 +425,8 @@ def _select(context, items):
 def _run(context, operation, directory, meshes, position_decimals):
     if operation in ("snapshot", "export", "context"):
         return _snapshot(context, operation, directory)
+    if operation == "send_export":
+        return _send_export(context, directory)
     if type(position_decimals) is not int or not 0 <= position_decimals <= 12:
         raise ValueError("坐标匹配小数位无效")
     reports, errors, selection = [], [], []
@@ -425,7 +462,7 @@ def _run(context, operation, directory, meshes, position_decimals):
 def run(operation, directory, meshes=(), position_decimals=3, scene=None):
     import bpy
 
-    if operation not in ("snapshot", "export", "context", "map", "import", "select_excess", "limit"):
+    if operation not in ("snapshot", "export", "context", "map", "import", "select_excess", "limit", "send_export"):
         raise ValueError("未知蒙皮权重动作")
     path = Path(directory).resolve()
     if not path.is_dir() or not path.name.startswith("qz-skin-transfer-"):

@@ -123,12 +123,27 @@ def _is_biped(rt, node):
     return bool(rt.isKindOf(node, rt.Biped_Object))
 
 
+def _biped_pose_kind(rt, node):
+    controller = node.controller
+    kind = text_type(rt.classOf(controller)).lower()
+    if kind == 'footsteps':
+        return 'biped_aux'
+    if kind in ('bipslave_control', 'vertical_horizontal_turn'):
+        root = controller.rootNode if rt.isProperty(controller, rt.Name('rootNode')) else None
+        if (root is None or not rt.isValidNode(root)
+                or text_type(rt.classOf(root.controller)).lower() != 'vertical_horizontal_turn'):
+            raise ValueError('%s：无法验证 Biped 控制器的根节点' % text_type(node.name))
+        return 'biped'
+    if _is_biped(rt, node):
+        return 'biped_aux'
+
+
 def _pose_failures(rt, targets, limits):
     failures = []
     for bone, matrix in targets:
         errors = _pose_error(bone.transform, matrix)
         if any(error > limit for error, limit in zip(errors, limits)):
-            kind = 'Biped' if _is_biped(rt, bone) else text_type(rt.classOf(bone.controller))
+            kind = 'Biped' if _biped_pose_kind(rt, bone) == 'biped' else text_type(rt.classOf(bone.controller))
             failures.append('%s（%s）：位置差 %.7g 系统单位（容差 %.7g），轴向角差 %.7g°，缩放相对差 %.7g%%'
                             % (text_type(bone.name), kind, errors[0], limits[0], errors[1], errors[2]*100.))
     return failures
@@ -172,7 +187,7 @@ def _set_pose(rt, bone, matrix, limits):
     error = _pose_error(bone.transform, matrix)
     if all(value <= limit for value, limit in zip(error, limits)):
         return
-    if not _is_biped(rt, bone):
+    if _biped_pose_kind(rt, bone) != 'biped':
         if error[2] <= limits[2] and _set_prs_components(
                 rt, bone, matrix, True, error[1] > limits[1]):
             return
@@ -190,18 +205,6 @@ def _set_pose(rt, bone, matrix, limits):
         rt.biped.setTransform(bone, rt.Name('rotation'), matrix.rotationPart, False)
     if _pose_error(bone.transform, matrix)[0] > limits[0]:
         rt.biped.setTransform(bone, rt.Name('pos'), matrix.translationPart, False)
-
-
-def _depth(node, rt):
-    count, seen = 0, set()
-    while node.parent is not None:
-        handle = _handle(rt, node)
-        if handle in seen:
-            raise ValueError('骨骼父级关系异常')
-        seen.add(handle)
-        count += 1
-        node = node.parent
-    return count
 
 
 def _skin(rt, node, exclusive=True):
@@ -671,12 +674,9 @@ def _pose_path(rt, node):
 
 
 def _pose_kind(rt, node):
-    if _is_biped(rt, node):
-        # Footsteps and driven nodes without editable controllers are not pose bones.
-        if (text_type(rt.classOf(node.controller)).lower() == 'footsteps'
-                or not rt.isProperty(node.controller, rt.Name('rootNode'))):
-            return 'biped_aux'
-        return 'biped'
+    kind = _biped_pose_kind(rt, node)
+    if kind is not None:
+        return kind
     if rt.isProperty(node, 'boneEnable') and node.boneEnable:
         return 'bone'
     return text_type(rt.classOf(node))
@@ -720,10 +720,9 @@ fn qzRigParentRotationV10 n = (
     if n.parent == undefined then quat 0 0 0 1
     else n.parent.transform.rotationpart
 )
-fn qzRigReadLocalRotationV10 n = (
+fn qzRigReadLocalRotationV11 n useBiped = (
     local mode=1, axis=0, angles=[0,0,0], q=quat 0 0 0 1
-    if isKindOf n Biped_Object then (
-        if classof n.controller == Footsteps or not isProperty n.controller #rootNode do throw "Biped auxiliary nodes are not pose bones"
+    if useBiped then (
         mode=2
         local world=n.transform.rotationpart
         q=((world as matrix3) * inverse ((qzRigParentRotationV10 n) as matrix3)).rotationpart
@@ -738,9 +737,9 @@ fn qzRigReadLocalRotationV10 n = (
     )
     #(mode,axis,angles.x,angles.y,angles.z,q.x,q.y,q.z,q.w)
 )
-fn qzRigSetLocalRotationV10 n mode axis a b c qx qy qz qw = (
+fn qzRigSetLocalRotationV11 n useBiped mode axis a b c qx qy qz qw = (
     local q=quat qx qy qz qw
-    if isKindOf n Biped_Object then (
+    if useBiped then (
         local world=(q as matrix3) * ((qzRigParentRotationV10 n) as matrix3)
         local root=n.controller.rootNode
         if root.parent != undefined do world = world * inverse (root.parent.transform.rotationpart as matrix3)
@@ -761,7 +760,10 @@ fn qzRigSetLocalRotationV10 n mode axis a b c qx qy qz qw = (
 
 def _local_rotation(rt, node):
     try:
-        raw = _rotation_native(rt, 'qzRigReadLocalRotationV10')(node)
+        kind = _biped_pose_kind(rt, node)
+        if kind == 'biped_aux':
+            raise ValueError('Biped 辅助节点不支持采集姿势')
+        raw = _rotation_native(rt, 'qzRigReadLocalRotationV11')(node, kind == 'biped')
         result = dict(mode=int(raw[0]), order=int(raw[1]),
                       angles=tuple(float(raw[i]) for i in (2,3,4)),
                       quat=tuple(float(raw[i]) for i in (5,6,7,8)))
@@ -791,8 +793,12 @@ def _rotation_changed(first, second):
 
 
 def _set_local_rotation(rt, node, data):
-    return _rotation_native(rt, 'qzRigSetLocalRotationV10')(
-        node, data['mode'], data['order'], *(tuple(data['angles']) + tuple(data['quat'])))
+    kind = _biped_pose_kind(rt, node)
+    if kind == 'biped_aux':
+        raise ValueError('%s：Biped 辅助节点不支持写入姿势' % text_type(node.name))
+    return _rotation_native(rt, 'qzRigSetLocalRotationV11')(
+        node, kind == 'biped', data['mode'], data['order'],
+        *(tuple(data['angles']) + tuple(data['quat'])))
 
 
 def _rotation_failures(rt, targets):
@@ -870,18 +876,6 @@ def _capture_pose(rt, influences, graph=None):
                 units_per_mm=float(rt.units.decodeValue('1mm')), rows=rows)
 
 
-def _pose_matrix(rt, values, translation_factor=1.):
-    # Construct inside MaxScript instead of allocating four temporary pymxs
-    # Point3 wrappers for every bone. No names or data are embedded in code.
-    fn = getattr(rt, 'qzRigPoseMatrixV7', None)
-    if fn is None:
-        rt.execute('fn qzRigPoseMatrixV7 v s = (matrix3 '
-                   '[v[1],v[2],v[3]] [v[4],v[5],v[6]] [v[7],v[8],v[9]] '
-                   '([v[10],v[11],v[12]] * s))')
-        fn = rt.qzRigPoseMatrixV7
-    return fn(rt.Array(*values), translation_factor)
-
-
 def _pose_transaction(rt, ordered, label, report, align_roots=None, graph=None, limits=None, changed=None):
     # Biped solvers may move the COM/siblings; ordinary bones also move their
     # descendants. Snapshot all affected nodes for verified failure recovery.
@@ -951,29 +945,26 @@ def _apply_last_pose(rt, nodes):
     if not influences:
         raise ValueError('所选模型没有影响骨骼')
     index = _pose_index(rt, _rig_pose_nodes(rt, list(influences.values()), graph), graph)
-    cached_paths = {tuple(row['path']) for row in cached['rows']}
-    problems, targets = [], []
+    targets = []
     for row in cached['rows']:
         path = tuple(row['path'])
         bone = index.get(path)
-        if bone is None:
-            problems.append('缺少骨骼：' + '/'.join(path))
-        elif graph.kind(bone) != row['kind']:
-            problems.append('骨骼类型不同：' + '/'.join(path))
-        else:
+        if bone is not None and graph.kind(bone) == row['kind']:
             targets.append((bone, row['rotation']))
-    for bone in influences.values():
-        if graph.path(bone) not in cached_paths:
-            problems.append('缓存中没有所选角色的骨骼：' + text_type(bone.name))
-    if problems:
-        raise ValueError('角色骨架与上次姿势不匹配，未应用：\n' + '\n'.join(problems[:12]))
+    cached_unmatched = len(cached['rows']) - len(targets)
+    current_unmatched = len(index) - len(targets)
+    if not targets:
+        raise ValueError('没有可匹配的骨骼，未应用姿势。上次姿势未匹配 %d 个，当前骨架未匹配 %d 个。'
+                         % (cached_unmatched, current_unmatched))
     ordered = sorted(targets, key=lambda item: graph.depth(item[0]))
     report = dict(mesh='、'.join(text_type(n.name) for n in nodes), changed=True,
-                  bones=len(ordered), models=len(nodes), pose='last', rotation_only=True)
+                  bones=len(ordered), models=len(nodes), pose='last', rotation_only=True,
+                  cached_unmatched=cached_unmatched, current_unmatched=current_unmatched)
     result, observed = _rotation_transaction(rt, ordered, report, graph)
     memory = _pose_memory()
-    memory.applied_pose = observed
-    memory.applied_source = cached
+    complete = not (cached_unmatched or current_unmatched)
+    memory.applied_pose = observed if complete else None
+    memory.applied_source = cached if complete else None
     return result
 
 

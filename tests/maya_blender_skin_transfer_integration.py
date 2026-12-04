@@ -6,9 +6,9 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-from types import SimpleNamespace
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -180,7 +180,6 @@ def run():
     from dcc_bridge import DccClient
     from maya_actions.fbx_blender import receive_blender
     from maya_bridge import ACTIONS
-    from ui.maya_blender_skin_transfer import run_blender_transfer
 
     folder = Path(os.environ['QZ_NATIVE_RESULT']).parent
     executable = Path(os.environ['QZ_TEST_BLENDER']).resolve(strict=True)
@@ -203,13 +202,15 @@ def run():
                 cmds.skinPercent(skin, f'{shape}.vtx[{index}]', transformValue=weights, zeroRemainingInfluences=True)
             cmds.select(shape, replace=True)
 
-            def maya_call(action, timeout, connect_timeout, **params):
-                return dict(ok=True, data=ACTIONS[action](**params))
-
             blender = DccClient.for_dcc('blender', port=int((folder / 'port').read_text()))
-            blender.connected = True
-            result = run_blender_transfer(SimpleNamespace(connected=True, call=maya_call), blender)
-            assert result['ok'], result
+            # Keep checking the legacy selected-target endpoint for older clients.
+            with tempfile.TemporaryDirectory(prefix='qz-skin-transfer-') as directory:
+                target = blender.call('skin_weights_target_maya', timeout=30)
+                assert target['ok'], target
+                source = ACTIONS['skin_weights_export_blender'](directory)
+                result = blender.call('skin_weights_receive_maya', timeout=605, directory=directory,
+                                      source=source, target=target['data'])
+                assert result['ok'], result
         finally:
             (folder / 'stop').touch()
             if process.wait(timeout=10):

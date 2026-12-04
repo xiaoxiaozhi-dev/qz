@@ -78,9 +78,6 @@ class LogPanel(QtWidgets.QWidget):
         self._max_lines = max(MIN_MAX_LINES, min(n, MAX_MAX_LINES))
         self._trim()
 
-    def line_count(self) -> int:
-        return self._view.document().blockCount()
-
     def copy_all(self):
         QtWidgets.QApplication.clipboard().setText(self._view.toPlainText())
 

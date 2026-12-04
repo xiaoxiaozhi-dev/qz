@@ -44,6 +44,22 @@ _disconnecting = False
 _session_id = None
 _server_thread = None
 
+
+def _error_text(value):
+    if isinstance(value, bytes):
+        return value.decode('utf-8', 'replace')
+    return type(u'')(value)
+
+
+def _exception_text(exc):
+    # Python 2's exception stringification can escape Unicode or fail entirely.
+    if len(exc.args) == 1 and isinstance(exc.args[0], (bytes, type(u''))):
+        return _error_text(exc.args[0])
+    try:
+        return _error_text(exc)
+    except UnicodeError:
+        return _error_text(repr(exc))
+
 # 项目目录进 path，让 max_actions / max_bridge 能被 import
 if PROJECT_DIR not in sys.path:
     sys.path.insert(0, PROJECT_DIR)
@@ -122,9 +138,13 @@ def dispatch(action, **kwargs):
     try:
         result = ACTIONS[action](**kwargs)
         return {"ok": True, "data": result}
-    except Exception:
+    except Exception as exc:
         import traceback
-        return {"ok": False, "error": traceback.format_exc()}
+        detail = _error_text(traceback.format_exc())
+        message = _exception_text(exc)
+        if message and message not in detail:
+            detail += message
+        return {"ok": False, "error": detail}
 
 
 # ── 跨线程任务队列 ──────────────────────────────
@@ -305,10 +325,7 @@ def handle_client(conn):
 
     except Exception as e:
         try:
-            try:
-                message = type(u'')(e)
-            except UnicodeError:
-                message = repr(e)
+            message = _exception_text(e)
             err = json.dumps({"ok": False, "error": message},
                              ensure_ascii=False) + "\n"
             conn.sendall(err.encode("utf-8"))

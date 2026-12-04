@@ -86,15 +86,13 @@ def _call(client, action, timings, side, **kwargs):
     return response
 
 
-def run_transfer(maya_client, max_client, max_influences=4):
+def run_transfer(maya_client, max_client):
     started, timings = time.perf_counter(), {}
     try:
         if max_client is None or not getattr(max_client, "connected", False):
             raise RuntimeError("Max 未连接，请先在中台连接 Max")
         if not getattr(maya_client, "connected", False):
             raise RuntimeError("Maya 未连接，请先在中台连接 Maya")
-        if type(max_influences) is not int or max_influences < 1:
-            raise ValueError("最大影响数必须为正整数")
         with tempfile.TemporaryDirectory(prefix="qz-skin-transfer-", ignore_cleanup_errors=True) as directory:
             response = _call(maya_client, "skin_weights_export_max", timings, "maya", timeout=300, directory=directory)
             if response.get("ok"):
@@ -108,9 +106,9 @@ def run_transfer(maya_client, max_client, max_influences=4):
                 if ready:
                     if not getattr(max_client, "connected", False):
                         raise RuntimeError("Max 已断开，未开始导入，请重新连接 Max")
-                    response = _call(max_client, "skin_weights_import_max", timings, "max",
+                    response = _call(max_client, "skin_weights_import_max_indexed", timings, "max",
                                      timeout=305, connect_timeout=1, execution_timeout=300,
-                                     directory=directory, meshes=ready, max_influences=max_influences)
+                                     directory=directory, meshes=ready)
                     if not response.get("ok") and "timeout" in response.get("error", "").lower():
                         response["error"] += "；超时不代表 Max 已停止导入，请等待完成后确认，勿重复发送"
                     if response.get("ok"):
@@ -125,7 +123,7 @@ def run_transfer(maya_client, max_client, max_influences=4):
     elapsed = time.perf_counter() - started
     timings["local_other"] = max(0., elapsed - sum(timings.values()))
     data = response["data"] if response.get("ok") else response
-    data.update(operation="send_max", threshold=max_influences, elapsed_seconds=round(elapsed, 6),
+    data.update(operation="send_max", elapsed_seconds=round(elapsed, 6),
                 timings_seconds={key: round(value, 6) for key, value in timings.items()})
     return response
 
@@ -139,7 +137,7 @@ def format_transfer_messages(response):
         errors, count = data.get("errors", []), data.get("count", 0)
         status = "完成" if not errors else "部分完成" if count else "未完成"
         messages.append(("info", f'发送到 Max {status}：成功 {count} 个模型，导入 {data.get("vertices", 0)} 个顶点，'
-                         f'跳过或失败 {len(errors)} 个模型；Skin 最大影响数设置为 {data.get("threshold", 4)}。'))
+                         f'跳过或失败 {len(errors)} 个模型。'))
         if data.get("warning"):
             messages.append(("warn", data["warning"]))
         for report in data.get("reports", []):

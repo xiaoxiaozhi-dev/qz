@@ -10,6 +10,7 @@ import zipfile
 import numpy as np
 
 import paths
+from ui.maya_blender_skin_transfer import _named_target
 from ui.skin_transfer import prepare_transfer
 from ui.skin_weight_files import (
     POSITION_MATCH_DECIMALS, _unique_meshes, cache_filename, read_archive, write_archive,
@@ -19,6 +20,9 @@ from ui.skin_weights import format_log_messages, process_snapshot
 
 
 ACTION = "skin_weights_blender"
+CLIPBOARD_OPERATIONS = ("copy_selection", "paste_selection")
+CLIPBOARD_MODES = {"bind": "蒙皮姿势", "current": "当前姿势"}
+SEND_TARGETS = {"send_maya": "Maya", "send_max": "Max"}
 
 
 class PendingJobError(RuntimeError):
@@ -204,18 +208,90 @@ def _inspect(client, directory, operation, threshold, mode, data):
                 max_influences=None if data["errors"] else max(report["max_after"] for report in reports))
 
 
-def run_operation(client, operation, threshold=4, mode=0, transfer_mode="vertex_id"):
+def _clipboard(client, directory, operation, clipboard_mode):
+    if operation == "copy_selection":
+        return _host(client, "clipboard_copy", directory, clipboard_mode=clipboard_mode)
+    mapped = _host(client, "clipboard_map", directory, clipboard_mode=clipboard_mode)
+    report = dict(direct_vertices=mapped["point_vertices"], interpolated_vertices=mapped["surface_vertices"])
+    entry = interpolate_weights(directory, mapped, report)
+    entry["copied_bones"] = mapped["bones"]
+    return _host(client, "clipboard_apply", directory, meshes=[entry], clipboard_mode=clipboard_mode)
+
+
+def run_send(client, target_client, operation):
+    started = time.perf_counter()
+    label = SEND_TARGETS[operation]
+    stage, directory, retain = "检查连接", None, False
+    preflight = {"timeout": 30, "connect_timeout": 2}
+    receiving = {"timeout": 605, "connect_timeout": 2}
+    if operation == "send_max":
+        preflight["execution_timeout"] = 25
+        receiving["execution_timeout"] = 600
+    try:
+        for bridge, host in ((target_client, label), (client, "Blender")):
+            if not getattr(bridge, "connected", False):
+                raise RuntimeError(f"{host} 未连接，请先在中台连接 {host}")
+        stage = "采集 Blender 权重"
+        directory = Path(tempfile.mkdtemp(prefix="qz-skin-transfer-"))
+        try:
+            source = _host(client, "send_export", directory)
+        except PendingJobError:
+            retain = True
+            raise
+        if not getattr(target_client, "connected", False):
+            raise RuntimeError(f"{label} 已断开，未开始接收")
+        stage = f"定位 {label} 同名网格"
+        target = _named_target(target_client, source, **preflight)
+        stage = f"{label} 接收（{target['name']}）"
+        try:
+            response = target_client.call("skin_weights_receive_transfer", directory=str(directory),
+                                          source=source, target=target, **receiving)
+        except (OSError, RuntimeError, ValueError) as exc:
+            retain = True
+            raise RuntimeError(f"{exc}；请先确认 {label} 权重结果，再决定是否重发") from exc
+        if not isinstance(response, dict) or type(response.get("ok")) is not bool:
+            retain = True
+            raise RuntimeError(f"接收未返回有效结果；请先确认 {label} 权重结果")
+        if not response["ok"]:
+            message = response.get("error") or "接收未返回结果"
+            retain = any(token in message.lower() for token in ("timeout", "timed out", "超时", "未返回"))
+            if retain:
+                message += f"；请先确认 {label} 权重结果，再决定是否重发"
+            raise RuntimeError(message)
+        data = response.get("data")
+        if (not isinstance(data, dict) or data.get("name") != target["name"]
+                or data.get("vertices") != source["vertices"]):
+            retain = True
+            raise RuntimeError(f"接收报告的网格或顶点数不匹配；请先确认 {label} 权重结果")
+        result = dict(ok=True, data=dict(data, operation=operation, source_mesh=source["mesh"]))
+    except Exception as exc:
+        result = dict(ok=False, operation=operation, error=f"{stage}：{exc}")
+    finally:
+        if directory is not None and not retain:
+            shutil.rmtree(directory, ignore_errors=True)
+    data = result["data"] if result["ok"] else result
+    data["elapsed_seconds"] = time.perf_counter() - started
+    if retain:
+        data["retained_path"] = str(directory)
+    return result
+
+
+def run_operation(client, operation, threshold=4, mode=0, transfer_mode="vertex_id", *, clipboard_mode="bind"):
     started = time.perf_counter()
     directory = None
     data = dict(operation=operation, threshold=threshold, count=0, reports=[], errors=[])
     try:
         if not getattr(client, "connected", False):
             raise RuntimeError("Blender 未连接，请先在中台连接 Blender")
-        if operation not in ("check", "select_excess", "limit", "export_file", "import_file"):
+        if operation not in (*CLIPBOARD_OPERATIONS, "check", "select_excess", "limit", "export_file", "import_file"):
             raise ValueError("未知蒙皮权重操作")
+        if operation in CLIPBOARD_OPERATIONS and clipboard_mode not in CLIPBOARD_MODES:
+            raise ValueError("不支持的蒙皮选区匹配位置")
         directory = Path(tempfile.mkdtemp(prefix="qz-skin-transfer-blender-"))
         if operation in ("export_file", "import_file"):
             _files(client, directory, operation, transfer_mode, data)
+        elif operation in CLIPBOARD_OPERATIONS:
+            data.update(_clipboard(client, directory, operation, clipboard_mode))
         else:
             _inspect(client, directory, operation, threshold, mode, data)
         result = dict(ok=True, data=data)
@@ -232,7 +308,33 @@ def run_operation(client, operation, threshold=4, mode=0, transfer_mode="vertex_
 
 def format_result(result):
     data = result["data"] if result["ok"] else result
-    if data["operation"] not in ("export_file", "import_file"):
+    if data["operation"] in SEND_TARGETS:
+        label = SEND_TARGETS[data["operation"]]
+        if result["ok"]:
+            yield "info", (f'发送权重到 {label} 完成：{data["source_mesh"]} → {data["name"]}，'
+                           f'已更新 {data["vertices"]} 个顶点的普通权重。')
+        else:
+            yield "error", f'发送权重到 {label} 失败：{result["error"]}'
+        yield "info", f'总耗时 {data["elapsed_seconds"]:.3f} 秒'
+    elif data["operation"] in CLIPBOARD_OPERATIONS:
+        copying = data["operation"] == "copy_selection"
+        pose = CLIPBOARD_MODES.get(data.get("clipboard_mode"))
+        position = f"（匹配位置：{pose}）" if pose else ""
+        if not result["ok"]:
+            verb = "复制" if copying else "粘贴"
+            yield "error", f'{verb}选区权重失败：{result["error"]}'
+        elif copying:
+            yield "info", (f'{data["name"]} 已复制 {data["vertices"]} 个选区顶点，'
+                           f'包含 {data["triangles"]} 个完整三角面{position}')
+        else:
+            yield "info", (f'{data["name"]} 已粘贴 {data["vertices"]} 个选区顶点'
+                           f'（表面插值 {data["surface_vertices"]}，离散点 {data["point_vertices"]}）{position}')
+            if "neighbor_resolved" in data:
+                yield "info", (f'同类等距取样：邻接择一 {data.get("neighbor_resolved", 0)} 个，'
+                               f'固定择一 {data.get("fixed_resolved", 0)} 个')
+            if data.get("position_matched_bones"):
+                yield "info", f'按最近绑定位置匹配了 {data["position_matched_bones"]} 根骨骼'
+    elif data["operation"] not in ("export_file", "import_file"):
         yield from format_log_messages(result)
     else:
         verb = "导出" if data["operation"] == "export_file" else "导入"

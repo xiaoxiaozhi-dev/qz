@@ -12,6 +12,7 @@ from max_actions import vertex_color as color
 # Keep one short-lived target record. Only apply consumes it. A fresh snapshot
 # replaces it; reload/disconnect clears action state along with other clipboard data.
 _TARGET = None
+_UV_CHANNELS = (1, 2, 3, 4, 5)
 
 
 def _context(rt):
@@ -30,79 +31,136 @@ def _context(rt):
     return node, selected
 
 
-def _geometry(rt, node, selected):
+def _map_uv(ops, obj, faces, channel):
+    if not ops.getMapSupport(obj, channel):
+        return None
+    count = int(ops.getNumMapVerts(obj, channel))
+    if not count:
+        return None
+    coordinates, uv = {}, []
+    for fid, face in faces:
+        mids = [int(m) for m in ops.getMapFace(obj, channel, fid)]
+        if len(face) != len(mids) or any(not 1 <= m <= count for m in mids):
+            return None
+        row = []
+        for m in mids:
+            if m not in coordinates:
+                p = ops.getMapVert(obj, channel, m)
+                xy = float(p.x), float(p.y)
+                if any(math.isnan(v) or math.isinf(v) for v in xy):
+                    return None
+                coordinates[m] = xy
+            row.append(coordinates[m])
+        uv.append(row)
+    return uv
+
+
+def _geometry(rt, node, selected, scope='full', extra_maps=True):
     obj = node.baseObject
     ops = rt.polyop
-    faces, _ = color._topology_snapshot(rt, obj)
-    count = int(ops.getNumVerts(obj))
+    if scope == 'selection':
+        neighbors = ops.getFacesUsingVert(obj, rt.Array(*selected))
+        dead = set(color._ids(rt, ops.getDeadFaces(obj)))
+        incident = [(fid, tuple(int(v) for v in ops.getFaceVerts(obj, fid)))
+                    for fid in sorted(color._ids(rt, neighbors)) if fid not in dead]
+        ids = {v: i + 1 for i, v in enumerate(selected)}
+        faces = [(fid, face) for fid, face in incident if all(v in ids for v in face)]
+        edges = {}
+        for _, face in incident:
+            for v, w in zip(face, face[1:] + face[:1]):
+                if v in ids and w in ids:
+                    edge = tuple(sorted((ids[v], ids[w])))
+                    edges[edge] = edges.get(edge, 0) + 1
+        point_ids = selected
+    else:
+        faces, _ = color._topology_snapshot(rt, obj)
+        point_ids = range(1, int(ops.getNumVerts(obj)) + 1)
     points = []
-    for i in range(1, count + 1):
+    for i in point_ids:
         p = ops.getVert(obj, i)
         points.append(color.validate_gradient_point([float(p.x), float(p.y), float(p.z)]))
-    uv = None
-    if ops.getMapSupport(obj, 1):
-        map_count = int(ops.getNumMapVerts(obj, 1))
-        if map_count:
-            coordinates, uv = {}, []
-            for fid, face in faces:
-                mids = [int(m) for m in ops.getMapFace(obj, 1, fid)]
-                if len(face) != len(mids) or any(not 1 <= m <= map_count for m in mids):
-                    uv = None
-                    break
-                row = []
-                for m in mids:
-                    if m not in coordinates:
-                        p = ops.getMapVert(obj, 1, m)
-                        if any(math.isnan(v) or math.isinf(v) for v in (float(p.x), float(p.y))):
-                            break
-                        coordinates[m] = (float(p.x), float(p.y))
-                    row.append(coordinates[m])
-                if len(row) != len(face):
-                    uv = None
-                    break
-                uv.append(row)
-    stamp = hashlib.sha256(repr((selected, faces, points, uv)).encode('ascii')).hexdigest()
-    return dict(points=points, faces=[face for _, face in faces], uv=uv, selected=selected), stamp
+    maps = []
+    for channel in (_UV_CHANNELS if extra_maps else (1,)):
+        try:
+            uv = _map_uv(ops, obj, faces, channel)
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            # A missing or unreadable auxiliary map is not required for topology.
+            continue
+        if uv is not None:
+            maps.append((channel, uv))
+    topology = (incident, sorted(edges.items())) if scope == 'selection' else faces
+    stamp = hashlib.sha256(repr((selected, topology, points, maps)).encode('ascii')).hexdigest()
+    uv = maps[0][1] if maps and maps[0][0] == 1 else None
+    data = dict(points=points, faces=[face for _, face in faces], uv=uv,
+                uv_channels={str(ch): rows for ch, rows in maps if ch != 1}, selected=selected)
+    if scope == 'selection':
+        data.update(scope=scope, faces=[[ids[v] for v in face] for _, face in faces],
+                    edge_incidence=[[v, w, n] for (v, w), n in sorted(edges.items())])
+    return data, stamp
+
+
+def _source_colors(rt, node, selected, channel):
+    ops, obj = rt.polyop, node.baseObject
+    count = int(ops.getNumMapVerts(obj, channel)) if ops.getMapSupport(obj, channel) else 0
+    if not count:
+        raise ValueError('源模型没有 %s 通道的数据' % color.CHANNELS[channel][0])
+    selected_set = set(selected)
+    dead = set(color._ids(rt, ops.getDeadFaces(obj)))
+    faces = color._ids(rt, ops.getFacesUsingVert(obj, rt.Array(*selected)))
+    samples, values = {}, {}
+    for fid in faces:
+        if fid in dead:
+            continue
+        face = list(ops.getFaceVerts(obj, fid))
+        mids = list(ops.getMapFace(obj, channel, fid))
+        if len(mids) != len(face) or any(not 1 <= int(m) <= count for m in mids):
+            raise ValueError('源颜色通道的面映射无效，未复制')
+        for v, m in zip(face, mids):
+            v, m = int(v), int(m)
+            if v not in selected_set:
+                continue
+            if m not in samples:
+                p = ops.getMapVert(obj, channel, m)
+                samples[m] = color.validate_gradient_point([float(p.x), float(p.y), float(p.z)])
+            if values.setdefault(v, samples[m]) != samples[m]:
+                raise ValueError('选区有顶点在不同面上使用不同颜色，拓扑复制暂不支持颜色接缝')
+    if not values:
+        raise ValueError('选区没有带颜色的面顶点')
+    return values
 
 
 @register_action('vertex_color_match_snapshot')
-def vertex_color_match_snapshot(source=False, channel=0):
+def vertex_color_match_snapshot(source=False, channel=0, scope='full', extra_maps=False, previous_token=None):
     if type(source) is not bool:
         raise ValueError('无效的拓扑复制操作')
+    if scope not in ('full', 'selection') or type(extra_maps) is not bool:
+        raise ValueError('无效的拓扑采集范围')
     channel = color.validate_channel(channel)
     channel_name = color.CHANNELS[channel][0]
     from pymxs import runtime as rt
     global _TARGET
+    previous = _TARGET
     if not source:
         _TARGET = None
     try:
         node, selected = _context(rt)
+        if previous_token is not None:
+            if (source or previous is None or previous[0] != previous_token or previous[1] != node
+                    or previous[3] != channel or
+                    _geometry(rt, node, selected, previous[4], previous[5])[1] != previous[2]):
+                raise ValueError('计算期间目标模型或选区已变化，未粘贴')
         result = dict(object=node.name, channel=channel, channel_name=channel_name)
         if source:
-            if not rt.polyop.getMapSupport(node, channel) or not int(rt.polyop.getNumMapVerts(node, channel)):
-                raise ValueError('源模型没有 %s 通道的数据' % channel_name)
-            plan = color._plan(rt, node, set(selected), channel)
-            values = {}
-            selected_set = set(selected)
-            for _, face, mids in plan['faces']:
-                for v, m in zip(face, mids):
-                    if v not in selected_set:
-                        continue
-                    rgb = plan['colors'][m]
-                    if any(math.isnan(c) or math.isinf(c) for c in rgb):
-                        raise ValueError('选区含无效的 %s 数值，未复制' % channel_name)
-                    if values.setdefault(v, rgb) != rgb:
-                        raise ValueError('选区有顶点在不同面上使用不同颜色，拓扑复制暂不支持颜色接缝')
-            if not values:
-                raise ValueError('选区没有带颜色的面顶点')
+            values = _source_colors(rt, node, selected, channel)
             result.update(colors=sorted(values.items()), count=len(values), skipped=len(selected) - len(values))
-        mesh, stamp = _geometry(rt, node, selected)
+        extra_maps = extra_maps or scope == 'full'
+        mesh, stamp = _geometry(rt, node, selected, scope, extra_maps)
     except ValueError as exc:
         return dict(warning=color.text_type(exc))
     result.update(mesh)
     if not source:
         token = uuid.uuid4().hex
-        _TARGET = token, node, stamp, channel
+        _TARGET = token, node, stamp, channel, scope, extra_maps
         result['token'] = token
     return result
 
@@ -113,14 +171,15 @@ def vertex_color_match_apply(token=None, patch=None, mask=None):
     global _TARGET
     if _TARGET is None or token != _TARGET[0]:
         return dict(warning='目标模型的拓扑快照已失效，请重新粘贴')
-    _, saved_node, stamp, channel = _TARGET
+    _, saved_node, stamp, channel, scope, extra_maps = _TARGET
     _TARGET = None
     mask = (True, True, True) if channel == -2 else color.validate_mask(mask)
     if not any(mask) or not isinstance(patch, list) or not patch:
         raise ValueError('没有有效的拓扑颜色写入')
     try:
         node, selected = _context(rt)
-        if not rt.isValidNode(saved_node) or node != saved_node or _geometry(rt, node, selected)[1] != stamp:
+        if (not rt.isValidNode(saved_node) or node != saved_node or
+                _geometry(rt, node, selected, scope, extra_maps)[1] != stamp):
             raise ValueError('计算期间目标模型或选区已变化，未粘贴')
     except ValueError as exc:
         return dict(warning=color.text_type(exc))

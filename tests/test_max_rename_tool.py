@@ -9,7 +9,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from PySide6 import QtWidgets
+from PySide6 import QtCore, QtWidgets
 from ui import plugin_loader
 from ui.app_style import apply_application_style
 from ui.plugin_widget import apply_plugin_style
@@ -28,8 +28,14 @@ class MaxRenameCardTest(unittest.TestCase):
         self.client = Mock()
         self.client.call.return_value = {"ok": True, "data": {"count": 1}}
         self.widget = info.load_factory()(self.client, Mock())
-        self.addCleanup(self.widget.close)
+        self.addCleanup(self._dispose_widget)
         apply_plugin_style(self.widget)
+
+    def _dispose_widget(self):
+        self.widget.close()
+        self.widget.deleteLater()
+        self.app.sendPostedEvents(None, QtCore.QEvent.DeferredDelete)
+        self.app.processEvents()
 
     def test_buttons_route_max_actions(self):
         card = self.widget

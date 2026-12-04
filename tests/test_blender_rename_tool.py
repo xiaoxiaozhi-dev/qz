@@ -36,6 +36,8 @@ class BlenderRenameTests(unittest.TestCase):
                     self.exercise_card(window, app)
                 finally:
                     window.close()
+                    window.deleteLater()
+                    app.sendPostedEvents(None, QtCore.QEvent.DeferredDelete)
                     app.processEvents()
 
     def exercise_card(self, window, app):

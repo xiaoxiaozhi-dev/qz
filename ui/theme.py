@@ -75,11 +75,6 @@ def is_light(color: str) -> bool:
 
 
 # ── 配置文件 ──────────────────────────────────
-def data_dir() -> str:
-    """Portable personal data directory, shared with layout and settings."""
-    return paths.user_data_dir()
-
-
 def theme_path() -> str:
     return paths.user_state_path('theme.json')
 

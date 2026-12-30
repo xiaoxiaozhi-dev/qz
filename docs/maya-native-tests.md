@@ -14,7 +14,7 @@
 
 真实工具架等UI命令需要使用 `--gui`，例如 `tests/run_maya_native.py tests/maya_user_shelf_integration.py --gui`。该模式仍新建独立配置和进程，在GUI完成初始化后延迟执行fixture；报告batch=false，测试按运行器令牌及进程身份校验，不能连接现有交互场景。普通场景测试默认仍为batch，原有调用不变。
 
-当前环境的独立GUI模式在功能报告写出后退出会挂起，空GUI对照也能复现；60秒截止只清理该次新建进程。此时即使result.ok=true，launch.ok仍为false，应分别报告功能断言通过与宿主退出未通过，不宣称整个运行器成功。工具架验证细节见 [user-scripts.md](user-scripts.md)。
+GUI 测试结束后，运行器通过 Maya 的延迟队列调用 `cmds.quit`。全新配置可能弹出「安全用户设置校验和验证」，询问是否保存 MASH 或测试目录中 `userSetup.py` 的校验和。在隔离测试目录中可选择「否」，无需修改安全首选项。若窗口等待确认直到超时，运行器只结束本次新建进程。即使 `result.ok=true`，仍需核对 `launch.ok` 和退出码。工具架验证细节见 [user-scripts.md](user-scripts.md)。
 
 每次测试创建一个独立的 Maya 批处理进程。临时配置位于本次结果目录的 profile/，设置 MAYA_APP_DIR、跳过 userSetup.py、禁止插件自动加载，不读取原有 Maya 用户配置，不连接中台桥接，也不访问现有交互 Maya 场景。启动参数和配置隔离依据 [Autodesk 命令行说明](https://help.autodesk.com/cloudhelp/2023/ENU/Maya-GettingStarted/files/GUID-2E5D1D43-DC3D-4CB2-9A35-757598220F22.htm)及[环境路径说明](https://help.autodesk.com/cloudhelp/2024/ENU/Maya-EnvVar/files/GUID-228CCA33-4AFE-4380-8C3D-18D23F7EAC72.htm)。
 

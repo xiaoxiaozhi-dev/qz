@@ -55,8 +55,9 @@ temporary = path.with_suffix('.tmp')
 temporary.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
 temporary.replace(path)
 if os.environ.get('QZ_NATIVE_GUI') == '1':
-    # Return from the Python idle callback before Maya tears down its UI.
-    cmds.evalDeferred('quit -force -exitCode %d;' % (0 if report['ok'] else 1), lowestPriority=True)
+    # Queue the Python command once the fixture has yielded back to Maya.
+    import maya.utils
+    maya.utils.executeDeferred(cmds.quit, force=True, exitCode=0 if report['ok'] else 1)
 else:
     cmds.quit(force=True, exitCode=0 if report['ok'] else 1)
 ''', encoding='utf-8')

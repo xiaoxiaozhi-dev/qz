@@ -1,0 +1,7 @@
+{
+  "id": "aim_match",
+  "name": "朝向匹配",
+  "dcc": "maya",
+  "icon": "",
+  "widget_factory": "widget.create_widget"
+}

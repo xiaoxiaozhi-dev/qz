@@ -21,7 +21,7 @@ canvas_align.py — 画布节点对齐算法。
    菜单上用「垂直居中」「水平居中」两个名字，避免歧义。
 """
 
-from typing import Dict, Iterable, List, Tuple
+from typing import Iterable
 
 from PySide6 import QtCore
 

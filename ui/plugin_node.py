@@ -5,7 +5,7 @@ plugin_node.py — 画布上的"节点"，一个简化版的卡片。
 标题一行（暗色背景条），下面是 widget 自身内容。
 """
 
-from PySide6 import QtCore, QtGui, QtWidgets
+from PySide6 import QtCore, QtWidgets
 
 from . import theme
 from .plugin_widget import apply_plugin_style

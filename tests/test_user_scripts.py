@@ -525,7 +525,7 @@ class QtTests(Fixture):
 
     def test_card_real_click_runs_in_background_and_logs_on_ui_thread(self):
         from PySide6 import QtCore, QtTest
-        data = self.add()
+        self.add()
         info = store.scan_scripts()[0][0]
         logs = []
         log = types.SimpleNamespace(**{level: lambda value: logs.append((threading.current_thread(), value))
@@ -616,9 +616,12 @@ class QtTests(Fixture):
                 window._side._search.setText(info.name)
                 self.assertTrue(tree._groups[dcc].isExpanded())
                 self.assertEqual(custom_group().childCount(), 1)
-                target = custom_group().child(0)
-                tree.scrollToItem(target)
+                tree.scrollToItem(custom_group().child(0))
                 self.app.processEvents()
+                # A queued tree refresh can replace the search result while scrolling.
+                target = custom_group().child(0)
+                self.assertEqual(target.data(0, QtCore.Qt.UserRole), ('plugin', info.key))
+                self.assertIs(tree.itemAt(tree.visualItemRect(target).center()), target)
 
                 window._clients[dcc].connected = True
                 called = threading.Event()

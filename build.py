@@ -12,7 +12,6 @@ import sys
 import json
 from pathlib import Path
 import subprocess
-import tempfile
 import uuid
 
 from maintenance.release import create_manifest, create_package, verify_directory
@@ -307,6 +306,7 @@ def build():
         '--hidden-import=ui.maya_fbx_transfer',
         '--hidden-import=ui.vertex_positions',
         '--hidden-import=ui.local_mirror',
+        '--hidden-import=ui.pick_skin_influence',
         '--hidden-import=ui.vertex_color_match',
         '--hidden-import=ui.skin_weight_files',
         '--hidden-import=ui.skin_weight_mapping',

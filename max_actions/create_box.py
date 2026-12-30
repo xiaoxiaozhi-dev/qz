@@ -73,5 +73,5 @@ def create_box(size=10.0, pos=None, name="qz_box"):
         "size": size,
         "pos": pos,
         "replaced": replaced,      # 之前有同名物体被顶掉了
-        "node": rt.getNodeByName(name).name,
+        "node": box.name,
     }

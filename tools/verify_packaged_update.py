@@ -1,5 +1,4 @@
 """Exercise real updater + real exe selftest in disposable installations only."""
-import argparse
 import json
 from pathlib import Path
 import shutil

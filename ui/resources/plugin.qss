@@ -3,3 +3,10 @@ QWidget[qzPluginContent="true"] {
     background: #2d2d2d;
     color: #dddddd;
 }
+QCheckBox[qzIndicatorOnly="true"] { spacing: 0; }
+QPushButton[qzRole="recorded"]:enabled {
+    background: #305692;
+    border-color: #497ac0;
+}
+QPushButton[qzRole="recorded"]:hover { background: #3c6aae; }
+QPushButton[qzRole="recorded"]:pressed { background: #294a7d; }

@@ -8,7 +8,7 @@
 连上了但线程不对 → 说明 timer 没在主线程跑。
 """
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtWidgets
 from ui.plugin_widget import BasePluginWidget, set_role
 
 

@@ -1,6 +1,5 @@
 """Prepare a disposable updater executable so the installed helper can update too."""
 from pathlib import Path
-import os
 import shutil
 import tempfile
 

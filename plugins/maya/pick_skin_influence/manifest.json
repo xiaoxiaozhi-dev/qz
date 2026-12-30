@@ -1,0 +1,8 @@
+{
+  "id": "pick_skin_influence",
+  "name": "拾取蒙皮影响",
+  "dcc": "maya",
+  "icon": "",
+  "widget_factory": "widget.create_widget",
+  "shortcut": ""
+}

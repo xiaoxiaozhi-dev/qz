@@ -63,8 +63,9 @@ class ServerTests(unittest.TestCase):
                 worker = threading.Thread(target=pump, daemon=True)
                 worker.start()
             try:
+                port = 0
                 for cycle in range(2):
-                    listener = threading.Thread(target=server.start_server, args=(0 if cycle == 0 else port,), daemon=True)
+                    listener = threading.Thread(target=server.start_server, args=(port,), daemon=True)
                     listener.start()
                     wait_until(lambda: server._server_sock is not None)
                     port = server._server_sock.getsockname()[1]
@@ -169,9 +170,12 @@ class QtTests(unittest.TestCase):
     def test_status_row_buttons_versions_and_stale_ping_after_disconnect(self):
         from PySide6 import QtCore, QtTest
         window = self.window()
+        notices = []
+        window.plugin_bridge_state_changed.connect(lambda dcc, state: notices.append((dcc, state)))
         window._clients['maya'].last_ping_data = {'maya_version': '2024'}
         window._clients['max'].last_ping_data = {'max_version': '2020'}
         window._attached.update(maya=True, max=True)
+        window._on_ping_result(True, 'maya')
         window._on_ping_result(True, 'maya')
         window._on_ping_result(True, 'max')
         settings = window._side.settings
@@ -190,6 +194,8 @@ class QtTests(unittest.TestCase):
         self.assertFalse(window._clients['maya'].connected)
         self.assertTrue(window._bridge_ok['max'])
         self.assertEqual(settings._connection_buttons['maya'].text(), '连接')
+        self.assertEqual(notices, [('maya', 'ready'), ('max', 'ready'),
+                                   ('maya', 'waiting'), ('maya', 'offline')])
         self.assertEqual(settings._connection_buttons['max'].text(), '断开')
 
     def test_connect_copies_single_line_without_request_dialog_or_pending_state(self):

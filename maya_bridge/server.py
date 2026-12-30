@@ -57,7 +57,7 @@ def dispatch(action, **kwargs):
     try:
         result = ACTIONS[action](**kwargs)
         return {"ok": True, "data": result}
-    except Exception as e:
+    except Exception:
         import traceback
         return {"ok": False, "error": traceback.format_exc()}
 

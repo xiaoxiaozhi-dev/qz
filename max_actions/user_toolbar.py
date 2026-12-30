@@ -349,7 +349,7 @@ def user_script_toolbar(op='pin', root=None, script_id=''):
     if not updated:
         tools.append(item)
     # Verify the UI before writing persistent files; restore UI if IO fails.
-    toolbar = _render(config, tools)
+    _render(config, tools)
     try:
         _persist(config, startup, tools)
     except Exception:

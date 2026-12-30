@@ -203,6 +203,8 @@ def _clamp_to_screens(win: dict) -> dict:
 # ── 主窗口 ───────────────────────────────────────
 class MainWindow(QtWidgets.QMainWindow):
 
+    plugin_bridge_state_changed = QtCore.Signal(str, str)
+
     def __init__(self):
         super().__init__()
         apply_application_style(QtWidgets.QApplication.instance())
@@ -250,6 +252,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._ping_inflight = dict.fromkeys(DCC_PORTS, False)
         self._attached = dict.fromkeys(DCC_PORTS, False)
         self._health = {dcc: ConnectionHealth() for dcc in DCC_PORTS}
+        self._plugin_bridge_states = dict.fromkeys(DCC_PORTS, "offline")
         self._connection_announced = dict.fromkeys(DCC_PORTS, False)
         self._legacy_warned = set()
         self._connection_id = uuid.uuid4().hex
@@ -541,6 +544,10 @@ class MainWindow(QtWidgets.QMainWindow):
         set_clients = getattr(widget, "set_dcc_clients", None)
         if callable(set_clients):
             set_clients(self._clients)
+        set_bridge_state = getattr(widget, "set_bridge_state", None)
+        if callable(set_bridge_state):
+            self.plugin_bridge_state_changed.connect(set_bridge_state)
+            set_bridge_state(info.dcc, self._plugin_bridge_states[info.dcc])
         widget.action_label = info.name
         # 记一笔来源，排障时能一眼看出这个卡片连的是哪个 DCC
         widget._qz_dcc = info.dcc
@@ -780,6 +787,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self._versions, self._connection_pending)
         self._side.settings.set_bridge_health(
             {dcc: (health.state, health.reason) for dcc, health in self._health.items()})
+        for dcc, health in self._health.items():
+            state = "waiting" if self._connection_pending[dcc] else health.state
+            if self._plugin_bridge_states[dcc] != state:
+                self._plugin_bridge_states[dcc] = state
+                self.plugin_bridge_state_changed.emit(dcc, state)
 
     def _connection_notice(self, message):
         QtWidgets.QToolTip.showText(self.mapToGlobal(QtCore.QPoint(64, 48)),
@@ -942,7 +954,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._bridge_ok[dcc] = health.connected
         # ★ 同步给 client —— 插件卡片靠 client.connected 决定
         #   「未连接时按钮置灰」（Reload 卡片要）。
-        #   卡片拿不到 MainWindow 的信号，只能问 client 要状态。
+        #   保留现有卡片依赖的 client.connected。
         client = self._clients.get(dcc)
         if client is not None:
             client.connected = health.connected

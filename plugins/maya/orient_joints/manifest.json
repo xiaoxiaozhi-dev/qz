@@ -1,0 +1,7 @@
+{
+  "id": "orient_joints",
+  "name": "关节轴向",
+  "dcc": "maya",
+  "icon": "",
+  "widget_factory": "widget.create_widget"
+}

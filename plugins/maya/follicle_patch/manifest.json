@@ -1,0 +1,7 @@
+{
+  "id": "follicle_patch",
+  "name": "毛囊面片",
+  "dcc": "maya",
+  "icon": "",
+  "widget_factory": "widget.create_widget"
+}

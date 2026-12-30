@@ -11,8 +11,9 @@ import shutil
 import sys
 import tempfile
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ui"))
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "ui"))
+sys.path.insert(0, ROOT)
 
 import paths  # noqa: E402
 import max_setup  # noqa: E402  (ui/max_setup.py)
@@ -80,8 +81,8 @@ def main():
         check("用户内容仍在", "fn companyTool = true" in text2)
 
         print("\n3. 路径正确性")
-        check("project_dir 指向 qz 根",
-              os.path.basename(paths.project_dir()) == "qz",
+        check("project_dir 指向当前项目根目录",
+              os.path.samefile(paths.project_dir(), ROOT),
               paths.project_dir())
         blk = max_setup.build_block()
         real_start = os.path.join(paths.project_dir(), "max_bridge",

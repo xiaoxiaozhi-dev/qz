@@ -1,0 +1,7 @@
+{
+  "id": "controller_manager",
+  "name": "控制器管理",
+  "dcc": "maya",
+  "icon": "",
+  "widget_factory": "widget.create_widget"
+}

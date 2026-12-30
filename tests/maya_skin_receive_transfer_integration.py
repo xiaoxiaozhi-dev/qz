@@ -39,7 +39,7 @@ def run():
     mesh.write(ids, original)
     mesh.fn.setBlendWeights(mesh.path, mesh.component(ids), om.MDoubleArray([.2, .3, .4, .5, .6]))
     row_weights = [.25, .5, .25, .125, .0, .875, .2, .4, .4, .1, .2, .3, .0, .7, .3]
-    meta = dict(mesh="asymmetric source", name=node, vertices=5, bone_names=names)
+    meta = dict(mesh="asymmetric source", name=node, vertices=5, bone_names=names, skinning_method=0)
 
     def pack(path, values):
         path.write_bytes(struct.pack(f"<{len(values)}d", *values))
@@ -47,18 +47,22 @@ def run():
     def read():
         return list(_Mesh(path).read(ids))
 
+    def blend_values():
+        target_mesh = _Mesh(path)
+        return list(target_mesh.fn.getBlendWeights(target_mesh.path, target_mesh.component(ids)))
+
     def identify(source=meta):
-        return action.target_transfer(source)
+        return action.target_transfer(source, follow_source_skinning=True)
 
     def reject(directory, target, source=meta, *, expected):
-        before = read()
+        before = read(), blend_values(), cmds.getAttr(skin + ".skinningMethod")
         try:
             action.receive_transfer(str(directory), source, target)
         except (ValueError, RuntimeError) as exc:
             assert expected in str(exc), str(exc)
         else:
             raise AssertionError("invalid transfer was accepted")
-        assert read() == before
+        assert (read(), blend_values(), cmds.getAttr(skin + ".skinningMethod")) == before
 
     cmds.select(bones[-1], replace=True)
     before_selection = cmds.ls(selection=True, long=True)
@@ -66,14 +70,19 @@ def run():
         directory = Path(folder)
         weight_file = directory / "mesh-0.weights"
         pack(weight_file, row_weights)
+        cmds.setAttr(skin + ".skinningMethod", 2, lock=True)
         identity = identify()
-        assert identity["name"] == node and len(identity["bones"]) == 4
+        assert identity["name"] == node and len(identity["bones"]) == 4 and identity["skinning_method"] == 2
         old_settings = mesh.settings()
         old_dq = list(mesh.fn.getBlendWeights(mesh.path, mesh.component(ids)))
         cmds.upAxis(axis="z", rotateView=False)
         cmds.xform(node, ws=True, translation=(19, -1, 7))
         result = action.receive_transfer(folder, meta, identity)
         assert result["name"] == node and result["vertices"] == 5 and not result["created_skin"], result
+        assert result["target_shape"] == path and result["skinning_method"] == 0 and result["method_changed"], result
+        assert result["changed_weight_vertices"] == 5 and result["changed_dq_vertices"] == 0, result
+        assert cmds.getAttr(skin + ".skinningMethod") == 0 and cmds.getAttr(skin + ".skinningMethod", lock=True)
+        cmds.setAttr(skin + ".skinningMethod", lock=False)
         expected = [value for i in range(0, len(row_weights), 3) for value in row_weights[i:i + 3] + [0]]
         assert read() == expected
         assert mesh.settings() == old_settings
@@ -99,13 +108,44 @@ def run():
         extra = cmds.rename(bones[-1], "renamedExtra")
         reject(directory, identity, expected="身份已变化")
         cmds.setAttr(skin + ".skinningMethod", 1)
-        try:
-            identify()
-        except ValueError as exc:
-            assert "线性" in str(exc)
-        else:
-            raise AssertionError("DQ target was accepted")
+
+        dq_file, dq_source = directory / "mesh-0.dq", dict(meta, skinning_method=2)
+        reject(directory, identify(), dq_source, expected="DQ 权重文件缺失")
+        for invalid in (-.1, 1.1, float("nan")):
+            pack(dq_file, [0., 0., 0., 0., invalid])
+            reject(directory, identify(), dq_source, expected="源 DQ 权重含非有限值")
+        pack(dq_file, [0.] * 5)
+        mixed = action.receive_transfer(folder, dq_source, identify())
+        assert (mixed["skinning_method"], mixed["method_changed"], mixed["changed_weight_vertices"],
+                mixed["changed_dq_vertices"]) == (2, True, 0, 5), mixed
+        assert blend_values() == [0.] * 5
+        same = action.receive_transfer(folder, dq_source, identify())
+        assert not same["method_changed"] and same["changed_weight_vertices"] == same["changed_dq_vertices"] == 0, same
+
+        cmds.setAttr(bones[0] + ".rotateZ", -30.)
+        cmds.setAttr(bones[1] + ".rotateZ", 60.)
+
+        def deformed_points():
+            return [tuple(p) for p in om.MFnMesh(_Mesh(path).path).getPoints(om.MSpace.kWorld)]
+
+        linear_blend = deformed_points()
+        dq = [0., .25, .5, .75, 1.]
+        pack(dq_file, dq)
+        changed_dq = action.receive_transfer(folder, dq_source, identify())
+        assert changed_dq["changed_weight_vertices"] == 0 and changed_dq["changed_dq_vertices"] == 4, changed_dq
+        assert blend_values() == dq and deformed_points() != linear_blend
+
         cmds.setAttr(skin + ".skinningMethod", 0)
+        old_set = action._set_locked_value
+
+        def fail_after_method_change(commands, plug, value):
+            old_set(commands, plug, value)
+            if plug.endswith(".skinningMethod") and value == 2:
+                raise RuntimeError("injected failure after updating method and DQ")
+
+        pack(dq_file, [1.] * 5)
+        with patch.object(action, "_set_locked_value", fail_after_method_change):
+            reject(directory, identify(), dq_source, expected="已恢复原绑定和权重")
 
         mesh.write(ids, original)
         cmds.skinCluster(skin, edit=True, removeInfluence=bones[1])
@@ -134,4 +174,6 @@ def run():
         reject(directory, identify(), expected="无法唯一匹配")
 
     return dict(ok=True, meters=True, moved_and_changed_axis=True, exact_weights=True,
-                fbx_names=True, invalid_and_stale_rejected=True, rollback_after_bone_add=True)
+                fbx_names=True, invalid_and_stale_rejected=True, rollback_after_bone_add=True,
+                linear_from_blend=True, all_zero_blend_from_dual_quaternion=True, no_op_counts=True,
+                dq_only_changes_deformation=True, rollback_after_method_and_dq=True)

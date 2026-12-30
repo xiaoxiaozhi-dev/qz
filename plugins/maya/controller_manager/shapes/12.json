@@ -1,0 +1,1 @@
+{"version":1,"name":"定位器","shapes":[{"degree":1,"form":"open","knots":[0,1],"points":[[-1,0,0],[1,0,0]]},{"degree":1,"form":"open","knots":[0,1],"points":[[0,-1,0],[0,1,0]]},{"degree":1,"form":"open","knots":[0,1],"points":[[0,0,-1.6],[0,0,1.6]]}]}

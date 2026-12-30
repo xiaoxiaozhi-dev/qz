@@ -124,7 +124,6 @@ class PluginTree(QtWidgets.QTreeWidget):
     # ── 构建 ──────────────────────────────────
     def _build(self):
         self.clear()
-        root = self.invisibleRootItem()
         for dcc in DCC_ORDER:
             label = DCC_LABELS.get(dcc, dcc)
             group = QtWidgets.QTreeWidgetItem([label])

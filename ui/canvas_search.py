@@ -22,9 +22,9 @@ canvas_search.py — 画布上的搜索浮层（Ctrl+F 唤起）。
     要么走 name / id 的子串匹配。
 """
 
-from typing import Dict, List, Optional
+from typing import Dict, List
 
-from PySide6 import QtCore, QtGui, QtWidgets
+from PySide6 import QtCore, QtWidgets
 
 from . import theme
 from .plugin_loader import PluginInfo

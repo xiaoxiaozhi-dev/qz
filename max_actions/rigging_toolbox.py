@@ -661,18 +661,6 @@ class _PoseGraph(object):
         return info['original']
 
 
-def _pose_path(rt, node):
-    path, seen = [], set()
-    while node is not None:
-        handle = _handle(rt, node)
-        if handle in seen:
-            raise ValueError('骨骼父级关系异常')
-        seen.add(handle)
-        path.append(text_type(node.name))
-        node = node.parent
-    return tuple(reversed(path))
-
-
 def _pose_kind(rt, node):
     kind = _biped_pose_kind(rt, node)
     if kind is not None:

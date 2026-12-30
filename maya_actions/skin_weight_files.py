@@ -43,7 +43,7 @@ def _resolve_bones(bones, groups):
     return mapping
 
 
-def _write_rows(mesh, entry, directory, mapping):
+def _weight_batches(mesh, entry, directory, mapping):
     paths = {suffix: directory / f'mesh-{entry["index"]}.{suffix}'
              for suffix in ("offsets", "cols", "values", "dq")}
     lengths = dict(offsets=(entry["vertices"] + 1) * 4, cols=entry["nonzero"] * 4,
@@ -63,8 +63,42 @@ def _write_rows(mesh, entry, directory, mapping):
                 for pos in range(offsets[row] - offsets[0], offsets[row + 1] - offsets[0]):
                     dense[row * mesh.width + mapping[columns[pos]]] = values[pos]
             ids = list(range(start, start + size))
-            mesh.write(ids, dense)
-            mesh.fn.setBlendWeights(mesh.path, mesh.component(ids), mesh.om.MDoubleArray(_read(dq_file, size)))
+            yield ids, dense, _read(dq_file, size)
+
+
+def _blend_weights(mesh, ids):
+    weights = array("d", mesh.fn.getBlendWeights(mesh.path, mesh.component(ids)))
+    if len(weights) != len(ids):
+        raise RuntimeError("Maya 返回的 DQ 权重数量不一致")
+    return weights
+
+
+def _write_rows(mesh, entry, directory, mapping):
+    weight_changes = dq_changes = 0
+    for ids, values, dq in _weight_batches(mesh, entry, directory, mapping):
+        previous = array("d", mesh.read(ids))
+        previous_dq = _blend_weights(mesh, ids)
+        if previous != values:
+            weight_changes += sum(previous[i:i + mesh.width] != values[i:i + mesh.width]
+                                  for i in range(0, len(values), mesh.width))
+            mesh.write(ids, values)
+        if previous_dq != dq:
+            dq_changes += sum(a != b for a, b in zip(previous_dq, dq))
+            mesh.fn.setBlendWeights(mesh.path, mesh.component(ids), mesh.om.MDoubleArray(dq))
+    return weight_changes, dq_changes
+
+
+def _set_skinning_method(cmds, plug, value):
+    if cmds.getAttr(plug) == value:
+        return
+    locked = cmds.getAttr(plug, lock=True)
+    if locked:
+        cmds.setAttr(plug, lock=False)
+    try:
+        cmds.setAttr(plug, value)
+    finally:
+        if locked:
+            cmds.setAttr(plug, lock=True)
 
 
 def _interpolated_components(directory, entry):
@@ -122,6 +156,7 @@ def _import_one(cmds, directory, entry, groups):
     bone_settings = [(node + ".liw", cmds.getAttr(node + ".liw"), cmds.getAttr(node + ".liw", lock=True))
                      for node in resolved.values() if cmds.objExists(node + ".liw")]
     created, settings, mesh, changed = None, [], None, False
+    previous_method = None
     try:
         if not skins:
             # 新建绑定也会设置 liw；原来锁住的骨骼属性必须先暂时解除。
@@ -132,6 +167,8 @@ def _import_one(cmds, directory, entry, groups):
             created = cmds.skinCluster(list(resolved.values()), shape, toSelectedBones=True, normalizeWeights=1)[0]
             changed = True
         mesh = _Mesh(shape)
+        method_plug = mesh.skin + ".skinningMethod"
+        previous_method = cmds.getAttr(method_plug)
         initial = {item[0]: item for item in bone_settings}
         settings = [initial.get(item[0], item) for item in mesh.settings()]
         known = {item[0] for item in settings}
@@ -150,20 +187,22 @@ def _import_one(cmds, directory, entry, groups):
         target = {bone.fullPathName(): index for index, bone in enumerate(mesh.influences)}
         mapping = {column: target[node] for column, node in resolved.items()}
         changed = True
-        _write_rows(mesh, entry, directory, mapping)
-        if method is not None:
-            plug = mesh.skin + ".skinningMethod"
-            locked = cmds.getAttr(plug, lock=True)
-            try:
-                if locked:
-                    cmds.setAttr(plug, lock=False)
-                cmds.setAttr(plug, method)
-            finally:
-                if locked:
-                    cmds.setAttr(plug, lock=True)
+        weight_changes, dq_changes = _write_rows(mesh, entry, directory, mapping)
+        wanted_method = previous_method if method is None else method
+        _set_skinning_method(cmds, method_plug, wanted_method)
         mesh.set_settings(settings, restore=True)
+        if cmds.getAttr(method_plug) != wanted_method:
+            raise RuntimeError("Maya 写入后读回的蒙皮方式与权重文件不一致")
+        for ids, values, dq in _weight_batches(mesh, entry, directory, mapping):
+            if array("d", mesh.read(ids)) != values:
+                raise RuntimeError("Maya 写入后读回的普通权重与权重文件不一致")
+            if _blend_weights(mesh, ids) != dq:
+                raise RuntimeError("Maya 写入后读回的 DQ 权重与权重文件不一致")
         return dict(name=entry["name"], vertices=entry["vertices"], added_bones=len(missing),
                     created_skin=bool(created), skinning_method=method,
+                    changed_weight_vertices=weight_changes, changed_dq_vertices=dq_changes,
+                    method_changed=previous_method != wanted_method,
+                    source_host=entry.get("source_host"), source_path=entry.get("source_path"),
                     transfer_mode=entry.get("transfer_mode", "vertex_id"),
                     direct_vertices=entry.get("direct_vertices", 0),
                     interpolated_vertices=entry.get("interpolated_vertices", 0))
@@ -191,6 +230,11 @@ def _import_one(cmds, directory, entry, groups):
             except Exception as error:
                 recovery.append(f"移除新建 skinCluster 失败：{error}")
         elif changed:
+            if previous_method is not None:
+                try:
+                    _set_skinning_method(cmds, method_plug, previous_method)
+                except Exception as error:
+                    recovery.append(f"恢复蒙皮方式失败：{error}")
             recovery.append("已有蒙皮可能部分更新，请检查该模型；修正错误后可重新导入")
         if recovery:
             raise RuntimeError(str(exc) + "；" + "；".join(recovery)) from exc

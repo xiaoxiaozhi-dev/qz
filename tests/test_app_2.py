@@ -41,14 +41,15 @@ check("标题", w.windowTitle().startswith("Qz Tools"), w.windowTitle())
 # ⚠️ maya 侧 2026-10-21 补上了 ping / reload 两张卡片
 #   （原先只有 max 侧有，这次同步过去了）
 # 2026-11-02 加了 rename_tool（批量重命名卡片）
-check("扫到 maya 插件", maya == ["auto_setup",
-                                "fbx_to_blender", "fbx_to_max", "js_anim_tools", "local_mirror",
-                                "ping", "reload", "rename_tool", "skin_weights"], maya)
+check("扫到 maya 插件", maya == ["aim_match", "auto_setup", "controller_manager",
+                                "fbx_to_blender", "fbx_to_max", "follicle_patch", "js_anim_tools", "local_mirror",
+                                "orient_joints", "pick_skin_influence", "ping", "reload", "rename_tool", "skin_weights"], maya)
 check("扫到 max 插件", mx == ["auto_setup", "display_settings", "fbx_to_maya", "local_mirror",
-                              "ping", "reload", "rename_tool", "rigging_toolbox",
+                              "pick_skin_influence", "ping", "reload", "rename_tool", "rigging_toolbox",
                               "skin_weights", "vertex_color"], mx)
 check("扫到 Blender 插件", blender
-      == {"auto_setup", "fbx_to_maya", "local_mirror", "ping", "reload", "rename_tool", "skin_weights"})
+      == {"auto_setup", "fbx_to_maya", "local_mirror", "pick_skin_influence", "ping",
+          "reload", "rename_tool", "skin_weights"})
 check("复合键无歧义", len({p.key for p in w._all_plugins}) == len(w._all_plugins))
 
 # 2 activity 切换

@@ -51,7 +51,7 @@ def run(rt,tool,output):
     rt.biped.setTransform(com,rt.Name('rotation'),rt.quat(20.,rt.Point3(0,0,1))*rt.biped.getTransform(com,rt.Name('rotation')),False)
     rt.biped.setTransform(arm,rt.Name('rotation'),rt.quat(25.,rt.Point3(1,0,0))*rt.biped.getTransform(arm,rt.Name('rotation')),False)
     expected=tool._capture_pose(rt,influences)
-    handles={tool._pose_path(rt,n):tool._handle(rt,n) for n in tool._rig_pose_nodes(rt,influences)}
+    handles={path:tool._handle(rt,n) for path,n in tool._pose_index(rt,tool._rig_pose_nodes(rt,influences)).items()}
     rt.select(mesh);bound=tool.run('bind_pose')
     assert not bound['failed'] and memory.last_pose==expected,bound
     cached=memory.last_pose

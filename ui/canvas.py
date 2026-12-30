@@ -448,6 +448,14 @@ class Canvas(QtWidgets.QGraphicsView):
            contextMenuEvent 在 Qt 事件流里晚于 mousePressEvent，
            中间任何变化都会让它读到不同的 selected_ids()。
         """
+        proxy, control = self._wheel_target(event.pos())
+        if control is not None and control.property("qzItemContextMenu"):
+            local = proxy.mapFromScene(self.mapToScene(event.pos())).toPoint()
+            position = control.viewport().mapFrom(proxy.widget(), local)
+            if control.viewport().rect().contains(position):
+                control.customContextMenuRequested.emit(position)
+                event.accept()
+                return
         sel = self._ctx_sel_snapshot
         menu = self._build_context_menu()
         # 锁定 或 少于 2 个选中 → 整组置灰（现在菜单里全是对齐项，可以一刀切）

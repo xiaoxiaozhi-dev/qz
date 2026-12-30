@@ -86,7 +86,7 @@ def write_archive(directory, cache_dir, mesh, source, *, source_host="maya"):
     return destination
 
 
-def read_archive(path, directory, target, transfer_mode="vertex_id"):
+def read_archive(path, directory, target, transfer_mode="vertex_id", *, include_source=False):
     """先完整检查文件和稀疏索引，再交给 Maya；不重新量化或归一化。"""
     if not path.is_file():
         raise ValueError(f"没有找到该模型的权重文件：{path}")
@@ -167,9 +167,14 @@ def read_archive(path, directory, target, transfer_mode="vertex_id"):
                     raise ValueError("权重文件包含非有限几何坐标")
                 if suffix == "triangles" and (data >= vertices).any():
                     raise ValueError("权重文件三角形顶点编号越界")
-    return dict(index=target["index"], mesh=target["mesh"], name=target["name"],
-                vertices=vertices, target_vertices=target["vertices"], influences=width, nonzero=count,
-                bones=bones, skinning_method=method, geometry=geometry, transfer_mode=transfer_mode)
+    entry = dict(index=target["index"], mesh=target["mesh"], name=target["name"],
+                 vertices=vertices, target_vertices=target["vertices"], influences=width, nonzero=count,
+                 bones=bones, skinning_method=method, geometry=geometry, transfer_mode=transfer_mode)
+    if include_source:
+        source = metadata.get("source")
+        entry.update(source_host=source if source in ("maya", "max", "blender") else None,
+                     source_path=str(path))
+    return entry
 
 
 def run_file_operation(client, operation, transfer_mode="vertex_id"):
@@ -211,7 +216,8 @@ def run_file_operation(client, operation, transfer_mode="vertex_id"):
                 ready = []
                 for target in meshes:
                     try:
-                        ready.append(read_archive(cache_dir / cache_filename(target["name"]), directory, target, transfer_mode))
+                        ready.append(read_archive(cache_dir / cache_filename(target["name"]), directory,
+                                                  target, transfer_mode, include_source=True))
                     except Exception as exc:
                         result["errors"].append(dict(mesh=target["mesh"], error=str(exc), status="skipped"))
                 if ready and transfer_mode == "closest_point":
@@ -267,7 +273,21 @@ def format_file_messages(response):
         method = report.get("skinning_method")
         mode = {0: "线性蒙皮", 1: "双四元数蒙皮", 2: "混合蒙皮"}.get(method)
         detail = f"，蒙皮方式：{mode}" if mode else ""
-        messages.append(("info", f'{report["name"]}：{verb} {report["vertices"]} 个顶点，包含 DQ 权重{detail}。'))
+        if verb == "导入" and "changed_weight_vertices" in report:
+            ordinary, dq = report["changed_weight_vertices"], report["changed_dq_vertices"]
+            origin = {"maya": "Maya", "max": "Max", "blender": "Blender"}.get(report.get("source_host"))
+            archive = f"{origin} 导出的文件" if origin else "来源未记录的文件"
+            message = f'{report["name"]} 已核对 {archive} 中的 {report["vertices"]} 个顶点。'
+            if not any((ordinary, dq, report.get("method_changed"), report.get("added_bones"),
+                        report.get("created_skin"))):
+                message += "目标权重与文件已一致，0 个顶点发生变化。"
+            else:
+                message += f"普通权重变化 {ordinary} 点，DQ 权重变化 {dq} 点。"
+                if mode:
+                    message += f"蒙皮方式已设为{mode}。" if report.get("method_changed") else f"当前使用{mode}。"
+            messages.append(("info", message))
+        else:
+            messages.append(("info", f'{report["name"]}：{verb} {report["vertices"]} 个顶点，包含 DQ 权重{detail}。'))
         if report.get("transfer_mode") == "closest_point":
             messages.append(("info", f'按位置直接复制 {report["direct_vertices"]} 个顶点，'
                              f'最近表面点插值 {report["interpolated_vertices"]} 个顶点。'))

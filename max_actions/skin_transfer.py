@@ -357,11 +357,11 @@ def import_max(directory, meshes, max_influences=None):
     nodes, models = _scene_names(rt)
     reports, errors, plans = [], [], []
     successful = []
-    source_names = [mesh["name"] for mesh in meshes]
+    source_counts = Counter(mesh["name"] for mesh in meshes)
     for mesh in meshes:
         stage = _clock()
         try:
-            if source_names.count(mesh["name"]) != 1:
+            if source_counts[mesh["name"]] != 1:
                 raise ValueError(u"发送列表中存在同名模型")
             plan = _preflight(rt, directory, mesh, models, nodes)
             plans.append((mesh, plan))

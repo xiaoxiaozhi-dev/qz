@@ -22,7 +22,6 @@ selftest.py — 打包产物自检（**在 exe 内部**跑）。
 """
 
 import io
-import json
 import os
 import sys
 

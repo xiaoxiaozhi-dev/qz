@@ -14,7 +14,6 @@ Maya、Max 和 Blender 共用「一行 JSON 请求 + 一行 JSON 响应」的桥
 
 import json
 import socket
-import sys
 import threading
 import errno
 

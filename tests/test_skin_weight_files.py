@@ -1,6 +1,5 @@
 """项目文件、真实 Maya 动作替身、Qt 两按钮异步流程。"""
 import copy
-import importlib
 import json
 import os
 from pathlib import Path
@@ -150,7 +149,7 @@ class FileTests(unittest.TestCase):
         with zipfile.ZipFile(self.archive, "w") as archive:
             for name, value in content.items(): archive.writestr(name, value)
 
-    def test_roundtrip_full_precision_dq_and_constraints_without_reread(self):
+    def test_roundtrip_verifies_full_precision_dq_and_restored_constraints(self):
         rows, dq = copy.deepcopy(self.maya.rows), list(self.dq)
         settings, locks = self.maya.settings.copy(), self.maya.locks.copy()
         result = self.export()
@@ -164,8 +163,56 @@ class FileTests(unittest.TestCase):
         self.assertEqual(self.dq, dq)
         self.assertEqual(self.maya.settings, settings)
         self.assertEqual(self.maya.locks, locks)
-        self.assertEqual(len(self.maya.read_calls), reads)
+        self.assertEqual(len(self.maya.read_calls) - reads, 2)
+        report = response["data"]["reports"][0]
+        self.assertEqual((report["changed_weight_vertices"], report["changed_dq_vertices"]), (2, 2))
+        self.assertFalse(report["method_changed"])
+        self.assertEqual((report["source_host"], Path(report["source_path"])), ("maya", self.archive))
         self.assertEqual(self.maya.selection, ["|body"])
+
+    def test_max_archive_reports_dq_only_change_and_then_already_identical(self):
+        self.export()
+
+        def max_origin(content):
+            metadata = json.loads(content["manifest.json"])
+            metadata["source"] = "max"
+            content["manifest.json"] = json.dumps(metadata).encode()
+
+        self.mutate_archive(max_origin)
+        self.dq = [0., 0.]
+        self.maya.settings["skin.skinningMethod"] = 0
+        response = files.run_file_operation(self.client, "import_file")
+        report, = response["data"]["reports"]
+        self.assertEqual(report["source_host"], "max")
+        self.assertEqual((report["changed_weight_vertices"], report["changed_dq_vertices"]), (0, 2))
+        self.assertTrue(report["method_changed"])
+        self.assertTrue(any("Max 导出的文件" in message and "DQ 权重变化 2 点" in message
+                            for _, message in files.format_file_messages(response)))
+        self.assertEqual(self.dq, [.25, .75])
+        self.assertEqual(self.maya.settings["skin.skinningMethod"], 2)
+        self.assertEqual(self.maya.writes, 0)
+
+        response = files.run_file_operation(self.client, "import_file")
+        report, = response["data"]["reports"]
+        self.assertEqual((report["changed_weight_vertices"], report["changed_dq_vertices"]), (0, 0))
+        self.assertFalse(report["method_changed"])
+        self.assertTrue(any("0 个顶点发生变化" in message for _, message in files.format_file_messages(response)))
+        self.assertEqual(self.maya.writes, 0)
+
+    def test_no_op_native_setter_yields_verified_import_error(self):
+        self.export()
+        skin_class = sys.modules["maya.api.OpenMayaAnim"].MFnSkinCluster
+        self.maya.rows = [[0., 0., 1.]] * 2
+        with patch.object(skin_class, "setWeights", return_value=None):
+            response = files.run_file_operation(self.client, "import_file")
+        self.assertEqual(response["data"]["count"], 0, response)
+        self.assertIn("读回的普通权重", response["data"]["errors"][0]["error"])
+
+        self.dq = [0., 0.]
+        with patch.object(skin_class, "setBlendWeights", return_value=None):
+            response = files.run_file_operation(self.client, "import_file")
+        self.assertEqual(response["data"]["count"], 0, response)
+        self.assertIn("读回的 DQ 权重", response["data"]["errors"][0]["error"])
 
     def test_archive_restores_linear_dq_and_blended_modes_including_locked_attribute(self):
         for method in (0, 1, 2):
@@ -195,6 +242,7 @@ class FileTests(unittest.TestCase):
             content.pop("points.bin")
             content.pop("triangles.bin")
             metadata.pop("skinning_method")
+            metadata.pop("source")
             content["manifest.json"] = json.dumps(metadata).encode()
         self.mutate_archive(old_format)
         self.maya.settings["skin.skinningMethod"] = 0
@@ -202,6 +250,7 @@ class FileTests(unittest.TestCase):
         self.assertEqual(response["data"]["count"], 1, response)
         self.assertEqual(self.maya.settings["skin.skinningMethod"], 0)
         self.assertEqual(self.dq, [.25, .75])
+        self.assertIsNone(response["data"]["reports"][0]["source_host"])
         self.assertTrue(any(level == "warn" and "旧文件未记录蒙皮方式" in message
                             for level, message in files.format_file_messages(response)))
 
@@ -310,6 +359,7 @@ class FileTests(unittest.TestCase):
     def test_failed_existing_skin_reports_partial_update_and_restores_settings(self):
         self.export()
         settings = self.maya.settings.copy()
+        self.maya.rows[0] = [0., 0., 1.]
         self.maya.fail_write = 1
         response = files.run_file_operation(self.client, "import_file")
         self.assertEqual(response["data"]["count"], 0)
@@ -487,6 +537,7 @@ class FileTests(unittest.TestCase):
 
     def test_failed_closest_import_restores_previous_selection(self):
         self.export()
+        self.maya.rows[0] = [0., 0., 1.]
         self.maya.fail_write = 1
         response = files.run_file_operation(self.client, "import_file", "closest_point")
         self.assertEqual(response["data"]["count"], 0, response)
@@ -552,6 +603,7 @@ class FileTests(unittest.TestCase):
         self.assertEqual(response["data"]["count"], 1, response)
         self.assertFalse(response["data"]["selection_changed"])
         self.assertEqual(self.selection_sets[node], ["|body|bodyShape.vtx[1]"])
+        self.maya.rows[0] = [0., 0., 1.]
         self.maya.fail_write = self.maya.writes + 1
         response = files.run_file_operation(self.client, "import_file", "closest_point")
         self.assertEqual(response["data"]["count"], 0, response)

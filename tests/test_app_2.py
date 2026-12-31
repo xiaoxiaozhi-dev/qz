@@ -1,7 +1,13 @@
 """中台 2.0 集成测试（双 DCC：maya + max 并列）。"""
 import sys, os, json
+import tempfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+
+# Direct runs must also start from a blank layout and keep both windows isolated.
+_profile = tempfile.TemporaryDirectory(prefix="qz-app-2-")
+os.environ["QZ_DATA_DIR"] = _profile.name
+os.environ["QZ_USER_PLUGINS_DIR"] = os.path.join(_profile.name, "user_plugins")
 
 from PySide6 import QtCore, QtWidgets
 app = QtWidgets.QApplication(sys.argv)
@@ -25,11 +31,6 @@ def pump(n=10, ms=30):
 
 
 # 1 启动 + 插件扫描
-# ★ 先清掉上轮遗留的布局，否则启动就把 8 个节点全恢复了，
-#   后面「同名插件共存」这类断言会被上一轮的状态污染。
-_layout = layout_path()
-if os.path.isfile(_layout):
-    os.remove(_layout)
 w = MainWindow()
 pump()
 maya = sorted(p.id for p in w._all_plugins if p.dcc == "maya")
@@ -43,7 +44,8 @@ check("标题", w.windowTitle().startswith("Qz Tools"), w.windowTitle())
 # 2026-11-02 加了 rename_tool（批量重命名卡片）
 check("扫到 maya 插件", maya == ["aim_match", "auto_setup", "controller_manager",
                                 "fbx_to_blender", "fbx_to_max", "follicle_patch", "js_anim_tools", "local_mirror",
-                                "orient_joints", "pick_skin_influence", "ping", "reload", "rename_tool", "skin_weights"], maya)
+                                "orient_joints", "pick_skin_influence", "ping", "reload", "rename_tool",
+                                "rig_checklist", "skin_weights"], maya)
 check("扫到 max 插件", mx == ["auto_setup", "display_settings", "fbx_to_maya", "local_mirror",
                               "pick_skin_influence", "ping", "reload", "rename_tool", "rigging_toolbox",
                               "skin_weights", "vertex_color"], mx)

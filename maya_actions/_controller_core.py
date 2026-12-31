@@ -3,6 +3,7 @@ import math
 import re
 import uuid
 from contextlib import contextmanager
+from dataclasses import dataclass
 
 from . import _controller_data as data
 
@@ -63,6 +64,19 @@ def identical(first, second):
         if any(not close(x, y) for p, q in zip(a["points"], b["points"]) for x, y in zip(p, q)):
             return False
     return True
+
+
+@dataclass
+class _Creation:
+    target: str
+    world: object
+    placement: object
+    joint: bool = False
+    driver: str = ""
+
+    @property
+    def parent(self):
+        return self.target.rpartition("|")[0]
 
 
 class Editor:
@@ -137,6 +151,7 @@ class Editor:
         self.written = True
         shape = node + "|" + created.rsplit("|", 1)[-1]
         self.write_curve(shape, spec)
+        self.c.setAttr(shape + ".isHistoricallyInteresting", 0)
         return shape
 
     def unlocked(self, node):
@@ -178,55 +193,206 @@ class Editor:
             self.write_points(shape, spec)
         self.verify(node, specs)
 
-    def positions(self):
+    def _creation_targets(self, mode):
         c, om = self.c, self.om
-        if not self.selection:
-            return [om.MMatrix()]
-        placements = []
-        for item in self.selection:
-            if "." in item:
-                if not re.fullmatch(r".+\.(?:vtx|cv)\[\d+\]", item):
-                    raise ValueError("请选物体、关节、网格顶点或曲线 CV 创建")
-                pos = [x*self.unit for x in c.pointPosition(item, world=True)]
-                align = om.MTransformationMatrix()
-            else:
-                if c.nodeType(item) not in ("joint", "transform"):
-                    raise ValueError(f"不支持的创建目标 {item}")
-                pos = [x*self.unit for x in c.xform(item, q=True, ws=True, rotatePivot=True)]
-                matrix = om.MTransformationMatrix(self.path(item).inclusiveMatrix())
-                align = om.MTransformationMatrix()
-                align.setRotation(matrix.rotation(asQuaternion=True))
-            align.setTranslation(om.MVector(*pos), om.MSpace.kTransform)
-            placements.append(align.asMatrix())
-        return placements
+        seen, records = set(), []
+        for item in self.selection or [""]:
+            if not item or "." in item:
+                if mode != "none":
+                    raise ValueError("驱动需要选择物体或关节，空选区、顶点和 CV 只能使用「无」")
+                matrix = om.MMatrix()
+                if item:
+                    if not re.fullmatch(r".+\.(?:vtx|cv)\[\d+\]", item):
+                        raise ValueError("请选物体、关节、网格顶点或曲线 CV 创建")
+                    pos = c.pointPosition(item, world=True)
+                    translation = om.MTransformationMatrix()
+                    translation.setTranslation(om.MVector(*pos) * self.unit, om.MSpace.kTransform)
+                    matrix = translation.asMatrix()
+                records.append(_Creation("", matrix, matrix))
+                continue
 
-    def create(self, specs, size, zero, soft):
+            if not item.startswith("|"):
+                raise ValueError(f"不支持的创建目标 {item}")
+            path = self.path(item)
+            if path.node().hasFn(om.MFn.kShape):
+                path.pop()
+            if not path.length() or not path.node().hasFn(om.MFn.kTransform):
+                raise ValueError(f"不支持的创建目标 {item}")
+            target = path.fullPathName()
+            if target in seen:
+                continue
+            seen.add(target)
+            world = path.inclusiveMatrix()
+            if world.isSingular():
+                raise ValueError(f"{target} 的世界矩阵不可逆，请检查零缩放")
+            # Keep the object's axes and scale, but place the control at its pivot.
+            values = list(world)
+            values[12:15] = list(om.MFnTransform(path).rotatePivot(om.MSpace.kWorld))[:3]
+            records.append(_Creation(target, world, om.MMatrix(values), path.node().hasFn(om.MFn.kJoint)))
+        if mode != "none":
+            for record in records:
+                self._check_driver(record, mode, seen)
+        return records
+
+    def _check_driver(self, record, mode, selected):
+        c, target = self.c, record.target
+        self.unlocked(target)
+        if mode == "matrix":
+            if not c.attributeQuery("offsetParentMatrix", node=target, exists=True):
+                raise ValueError("当前 Maya 不支持偏移矩阵")
+            plugs = ["offsetParentMatrix"]
+        else:
+            attrs = ["translate", "rotate", "scale"]
+            if mode == "child":
+                if not c.getAttr(target + ".inheritsTransform"):
+                    raise ValueError(f"{target} 未继承父级变换，无法使用子级驱动")
+                if record.joint:
+                    if c.listConnections(target, source=False, destination=True, type="skinCluster"):
+                        raise ValueError(f"{target} 已参与蒙皮，无法在子级模式下归零关节方向")
+                    if any(not close(v, 1) for v in c.getAttr(target + ".scale")[0]):
+                        for child in c.listRelatives(target, children=True, fullPath=True, type="joint") or []:
+                            if (child not in selected and c.getAttr(child + ".segmentScaleCompensate")
+                                    and c.isConnected(target + ".scale", child + ".inverseScale")):
+                                raise ValueError(f"归零 {target} 会改变未选关节 {child} 的缩放补偿，请改用偏移矩阵")
+                    attrs.append("jointOrient")
+            plugs = [attr + axis for attr in attrs for axis in "XYZ"]
+        for attr in plugs:
+            plug = target + "." + attr
+            if not c.getAttr(plug, settable=True) or c.connectionInfo(plug, isDestination=True):
+                raise ValueError(f"{plug} 已锁定或已有输入连接，无法使用当前驱动方式")
+
+    def _stack_names(self, record, ctrl, grp, offset, start):
+        raw = record.target.rpartition("|")[2]
+        if ctrl and record.joint:
+            namespace, sep, leaf = raw.rpartition(":")
+            stem = re.sub(r"_?(joint|jnt)$", "", leaf, flags=re.IGNORECASE).rstrip("_")
+            raw = namespace + sep + (stem or leaf)
+        # Allocate the entire set once. The suffix always precedes "_ctrl".
+        index = 0 if raw else start
+        while True:
+            serial = f"{index:02d}" if index else ""
+            if raw:
+                base = raw + serial + ("_ctrl" if ctrl else "")
+            else:
+                base = ("ctrl_" if ctrl else "group_") + serial
+            names = []
+            if offset:
+                names.append(base + "_offset")
+            if grp:
+                names.append(base + "_grp")
+            if ctrl:
+                names.append(base)
+            if not any(self.c.objExists(":" + n) for n in names):
+                return names
+            index += 1
+
+    def _create_stack(self, record, parent, names, specs):
         c = self.c
-        placements = self.positions()
-        if soft:
-            size = c.softSelect(q=True, softSelectDistance=True) * self.unit
-        specs = data.geometry(data.sized(specs, size))
-        made = []
+        node = parent
+        for name in names:
+            kwargs = {"parent": node} if node else {}
+            created = c.createNode("transform", name=":" + name, skipSelect=True, **kwargs)
+            self.written = True
+            node += "|" + created.rpartition("|")[2]
+            if name == names[0]:
+                local = record.placement
+                if parent:
+                    local = local * self.path(parent).inclusiveMatrixInverse()
+                # The matrix form of xform takes internal centimetres, including in m/mm scenes.
+                c.xform(node, objectSpace=True, matrix=list(local))
+        if not self.path(node).inclusiveMatrix().isEquivalent(record.placement, 1e-6):
+            raise ValueError(f"{node} 无法准确匹配目标的世界变换")
+        if specs:
+            for spec in specs:
+                self.new_shape(node, spec)
+            self.verify(node, specs)
+        record.driver = node
+
+    def _matrix_driver(self, record):
+        c, om = self.c, self.om
+        target, driver = record.target, record.driver
+        # Maya uses row vectors. Capture the effective parent (including the old
+        # static OPM) once. Reading target.parentInverseMatrix live feeds back
+        # into offsetParentMatrix. Only the actual DAG parent supplies an inverse.
+        rest = om.MMatrix(c.getAttr(target + ".parentMatrix[0]"))
+        offset = rest * self.path(driver).inclusiveMatrixInverse()
+        mm = c.createNode("multMatrix", name=":" + driver.rpartition("|")[2] + "_matrix", skipSelect=True)
+        c.setAttr(mm + ".matrixIn[0]", *list(offset), type="matrix")
+        c.connectAttr(driver + ".worldMatrix[0]", mm + ".matrixIn[1]")
+        if record.parent and c.getAttr(target + ".inheritsTransform"):
+            c.connectAttr(record.parent + ".worldInverseMatrix[0]", mm + ".matrixIn[2]")
+        c.connectAttr(mm + ".matrixSum", target + ".offsetParentMatrix")
+
+    def _parent_source(self, record):
+        c, target, driver = self.c, record.target, record.driver
+        if record.joint:
+            # Avoid Maya inserting a transform above a joint on absolute parenting.
+            # Remove only the old joint parent's automatic scale compensation.
+            scale = record.parent + ".scale"
+            if record.parent and c.isConnected(scale, target + ".inverseScale"):
+                c.disconnectAttr(scale, target + ".inverseScale")
+                c.setAttr(target + ".inverseScale", 1, 1, 1)
+            result = c.parent(target, driver, relative=True, noInvScale=True)
+        else:
+            result = c.parent(target, driver, absolute=True)
+        record.target = driver + "|" + result[0].rpartition("|")[2]
+        if record.joint:
+            for attr in ("translate", "rotate", "jointOrient"):
+                c.setAttr(record.target + "." + attr, 0, 0, 0)
+            c.setAttr(record.target + ".scale", 1, 1, 1)
+
+    def _apply_driver(self, record, mode):
+        c, target, driver = self.c, record.target, record.driver
+        if mode == "child":
+            self._parent_source(record)
+        elif mode == "matrix":
+            self._matrix_driver(record)
+        else:
+            if mode == "prs":
+                c.pointConstraint(driver, target, maintainOffset=True)
+                c.orientConstraint(driver, target, maintainOffset=True)
+            else:
+                c.parentConstraint(driver, target, maintainOffset=True)
+            c.scaleConstraint(driver, target, maintainOffset=True)
+
+    def create(self, specs, size, create_options=None, soft=False, driver="none", zero=None):
+        if create_options is None:
+            create_options = {"ctrl": True, "grp": True if zero is None else zero}
+        if (not isinstance(create_options, dict)
+                or any(key not in ("ctrl", "grp", "offset") or type(value) is not bool
+                       for key, value in create_options.items())):
+            raise ValueError("创建选项无效")
+        ctrl, grp, offset = (create_options.get(key, False) for key in ("ctrl", "grp", "offset"))
+        if not (ctrl or grp or offset):
+            raise ValueError("请至少勾选 Ctrl、Grp 或 Offset 中的一项")
+        if driver not in ("none", "prs", "parent_scale", "matrix", "child"):
+            raise ValueError("未知驱动方式")
+        if ctrl:
+            if soft:
+                size = self.c.softSelect(q=True, softSelectDistance=True) * self.unit
+            specs = data.geometry(data.sized(data.geometry(specs), size))
+        else:
+            specs = None
+        records = self._creation_targets(driver)
+        ordered = sorted(records, key=lambda r: r.target.count("|"))
+        joints = {r.target: r for r in records if r.joint}
         with transaction(self):
-            i = 0
-            for placement in placements:
-                while True:
-                    i += 1
-                    name = "ctrl_%02d" % i
-                    if not c.objExists(":"+name) and not c.objExists(":"+name+"_grp"):
-                        break
-                top = c.createNode("transform", name=":"+name+("_grp" if zero else ""), skipSelect=True)
-                self.written = True
-                matrix = list(placement)
-                matrix[12:15] = [t/self.unit for t in matrix[12:15]]
-                c.xform(top, ws=True, matrix=matrix)
-                node = c.createNode("transform", name=":"+name, parent=top, skipSelect=True) if zero else top
-                node = c.ls(node, long=True)[0]
-                for spec in specs:
-                    self.new_shape(node, spec)
-                self.verify(node, specs)
-                made.append(node)
-            c.select(made, replace=True)
+            serial = 1
+            for record in ordered:
+                parent = joints.get(record.parent) if record.joint else None
+                names = self._stack_names(record, ctrl, grp, offset, serial)
+                if not record.target:
+                    serial += 1
+                self._create_stack(record, parent.driver if parent else "", names, specs)
+            if driver != "none":
+                # Children leave first, while their original paths still resolve.
+                for record in (reversed(ordered) if driver == "child" else ordered):
+                    self._apply_driver(record, driver)
+                for record in records:
+                    if not self.path(record.target).inclusiveMatrix().isEquivalent(record.world, 1e-6):
+                        raise ValueError(f"{record.target} 驱动后无法保持原世界变换，已撤销整批创建")
+            made = [r.driver for r in records]
+            self.c.select(made, replace=True)
         return made
 
     def mirror(self, source, target, specs, axis, space):

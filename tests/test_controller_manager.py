@@ -87,7 +87,18 @@ class Controllers(unittest.TestCase):
         self.assertFalse(card.findChildren(W.QComboBox))
         self.assertFalse(card.findChildren(W.QTabWidget))
         self.assertEqual(card.gallery.count(), 25)
-        self.assertEqual(len(card.findChildren(W.QRadioButton)), 15)
+        self.assertEqual(len(card.findChildren(W.QRadioButton)), 20)
+        self.assertTrue(card.ctrl.isChecked())
+        self.assertTrue(card.grp.isChecked())
+        self.assertFalse(card.offset.isChecked())
+        self.assertEqual(card.choice("driver"), "无")
+        labels = [card.form.itemAt(i, W.QFormLayout.LabelRole).widget().text() for i in (1, 2)]
+        self.assertEqual(labels, ["创建选项", "驱动选项"])
+        for buttons in ((card.ctrl, card.grp, card.offset), card.groups["driver"].buttons()):
+            self.assertEqual(len({b.y() for b in buttons}), 1)
+            for button in buttons:
+                self.assertGreaterEqual(button.width(), button.sizeHint().width())
+                self.assertTrue(card.rect().contains(button.geometry()))
         self.assertEqual(len(card.swatches), 32)
         self.assertGreaterEqual(min(b.height() for b in card.swatches), 14)
         self.assertEqual(self.client.calls, [])
@@ -103,11 +114,25 @@ class Controllers(unittest.TestCase):
         card.gallery.scrollToBottom()
         self.assertGreater(card.gallery.verticalScrollBar().value(), 0)
 
+    def test_swatches_fill_each_grid_cell(self):
+        for button, rgb in zip(self.card.swatches, library.data.PALETTE):
+            image = button.grab().toImage()
+            # A grab at fractional DPI can include a partially covered final pixel.
+            ratio = image.devicePixelRatio()
+            w, h = int(button.width() * ratio), int(button.height() * ratio)
+            expected = QtGui.QColor.fromRgbF(*rgb).name()
+            # Probe the four straight edges, away from the rounded corners.
+            for x, y in ((0, h//2), (w-1, h//2), (w//2, 0), (w//2, h-1), (w//2, h//2)):
+                self.assertEqual(image.pixelColor(x, y).name(), expected, button.accessibleName())
+
     def test_axes_and_actions(self):
         card = self.card
         card.soft.click()
         self.assertFalse(card.radius.isEnabled())
-        self.assertTrue(self.click(card.create_btn, "create")["soft"])
+        params = self.click(card.create_btn, "create")
+        self.assertTrue(params["soft"])
+        self.assertEqual(params["create_options"], {"ctrl": True, "grp": True, "offset": False})
+        self.assertEqual(params["driver"], "none")
         self.assertTrue(self.click(card.replace_btn, "replace")["shapes"])
         self.click(card.copy_btn, "capture")
         self.assertEqual(len(self.click(card.paste_btn, "paste")["shapes"]), 6)
@@ -125,6 +150,35 @@ class Controllers(unittest.TestCase):
         self.click(card.copy_color_btn, "copy_color")
         self.assertEqual(self.click(card.paste_color_btn, "color")["color"]["index"], 13)
         self.assertEqual(self.click(card.default_btn, "width")["value"], -1)
+
+    def test_group_drivers_without_curve(self):
+        card = self.card
+        card.ctrl.click()
+        card.offset.click()
+        self.assertFalse(card.radius.isEnabled() or card.soft.isEnabled())
+        card.gallery.setCurrentRow(-1)
+        group = card.groups["driver"]
+        self.assertTrue(group.exclusive())
+        self.assertEqual([b.text() for b in group.buttons()], ["无", "t/r/s", "p/s", "OPM", "child"])
+        self.assertEqual(card.offset.text(), "Offset")
+        self.assertTrue(all(b.toolTip() for b in group.buttons()))
+        self.assertIn("offsetParentMatrix", group.buttons()[3].toolTip())
+        for button, mode in zip(group.buttons(), ("none", "prs", "parent_scale", "matrix", "child")):
+            self.assertTrue(button.isEnabled())
+            button.click()
+            params = self.click(card.create_btn, "create")
+            self.assertEqual(params["create_options"], {"ctrl": False, "grp": True, "offset": True})
+            self.assertEqual(params["driver"], mode)
+            self.assertFalse({"shapes", "soft", "radius"}.intersection(params))
+            self.assertIn("套组", self.log.messages[-1])
+        card.grp.click()
+        card.offset.click()
+        card.create_btn.click()
+        self.assertIn("至少勾选", self.log.messages[-1])
+        self.assertEqual(len(self.client.calls), 5)
+        card.ctrl.click()
+        self.assertTrue(card.radius.isEnabled() and card.soft.isEnabled())
+        self.assertEqual(card.choice("driver"), "child")
 
     def test_width_tenths_and_default(self):
         slider = self.card.width_slider

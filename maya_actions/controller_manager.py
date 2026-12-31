@@ -72,8 +72,9 @@ def _appearance(editor, nodes, op, options):
 def _execute(op, options):
     ed = Editor()
     if op == "create":
-        made = ed.create(data.geometry(options.get("shapes")), options.get("radius", 1.0),
-                         options.get("zero", True), options.get("soft", False))
+        made = ed.create(options.get("shapes"), options.get("radius", 1.0),
+                         create_options=options.get("create_options"), soft=options.get("soft", False),
+                         driver=options.get("driver", "none"), zero=options.get("zero"))
         return {"count": len(made), "names": made}
     nodes = ed.targets()
     if op in ("capture", "copy_color"):

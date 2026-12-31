@@ -1,0 +1,7 @@
+{
+  "id": "rig_checklist",
+  "name": "绑定场景检查",
+  "dcc": "maya",
+  "icon": "",
+  "widget_factory": "widget.create_widget"
+}

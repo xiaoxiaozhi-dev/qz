@@ -45,7 +45,10 @@ def run():
     arrow, ring, square, box = [doc["shapes"] for doc in docs[:4]]
     for doc in docs:
         c.select(clear=True)
-        call("create", shapes=doc["shapes"], zero=False)
+        ctrl = call("create", shapes=doc["shapes"], zero=False)["names"][0]
+        curves = core.Editor().shapes(ctrl)
+        assert len(curves) == len(doc["shapes"]) == len(c.ls(curves, visible=True))
+        assert all(c.getAttr(s + ".ihi") == 0 for s in curves)
         result = read()
         assert core.identical(result, data.sized(doc["shapes"], 1))
         if doc["name"] == "环形箭头":
@@ -62,6 +65,7 @@ def run():
             checks.append("arc_arrow")
     assert "arc_arrow" in checks
     checks.append("library")
+    checks.append("new_shapes_hidden_in_channel_box_visible_in_scene")
     c.select(clear=True)
     joint = c.joint(position=(4, 2, 3))
     c.setAttr(joint+".jointOrientZ", 32)
@@ -74,7 +78,65 @@ def run():
     assert not c.objExists(a) and c.ls(sl=True) == [joint]
     c.redo()
     assert c.objExists(a)
+    assert all(c.getAttr(s + ".ihi") == 0 for s in core.Editor().shapes(a))
     checks.append("joint_zero_undo")
+
+    # Controller names normalize terminal joint/jnt suffixes and increment the
+    # complete generated set when the normalized controller already exists.
+    c.select(clear=True)
+    wrist = c.joint(name="wrist_joint", position=(8, 0, 0))
+    wrist_upper = c.joint(name="wrist_Joint", position=(10, 0, 0))
+    c.select(wrist)
+    first = call("create", shapes=arrow, create_options={"ctrl": True, "grp": True, "offset": False})
+    assert first["names"][0].endswith("|wrist_ctrl")
+    assert c.objExists("wrist_ctrl_grp") and c.objExists("wrist_ctrl")
+    c.select(wrist_upper)
+    second = call("create", shapes=arrow, create_options={"ctrl": True, "grp": True, "offset": False})
+    assert second["names"][0].endswith("|wrist01_ctrl")
+    assert c.objExists("wrist01_ctrl_grp") and c.objExists("wrist01_ctrl")
+    checks.append("joint_name_normalization")
+
+    # Without Ctrl the generated groups are parallel driver nodes. Ordinary
+    # drive modes keep the source DAG parent unchanged.
+    mesh = c.polyCube(name="driver_mesh", constructionHistory=False)[0]
+    source_parent = (c.listRelatives(mesh, parent=True, fullPath=True) or [None])[0]
+    c.select(mesh)
+    group_only = call("create", shapes=arrow,
+                      create_options={"ctrl": False, "grp": True, "offset": True},
+                      driver="prs")
+    assert group_only["names"][0].endswith("|driver_mesh_grp")
+    assert c.objExists("driver_mesh_offset") and c.objExists("driver_mesh_grp")
+    assert (c.listRelatives(mesh, parent=True, fullPath=True) or [None])[0] == source_parent
+    assert c.listConnections(mesh + ".translateX", source=True, type="pointConstraint")
+    assert c.listConnections(mesh + ".rotateX", source=True, type="orientConstraint")
+    assert c.listConnections(mesh + ".scaleX", source=True, type="scaleConstraint")
+    c.setAttr(group_only["names"][0] + ".tx", 3)
+    assert abs(c.getAttr(mesh + ".tx") - 3) < 1e-6
+    c.select(mesh)
+    call("create", fail=True, create_options={"grp": True}, driver="child")
+    assert not c.listRelatives(mesh, parent=True)
+    checks.append("group_driver_keeps_parent")
+
+    # Child is the only mode that changes the source hierarchy.
+    mesh = c.polyCube(name="free_mesh", constructionHistory=False)[0]
+    c.select(mesh)
+    child = call("create", shapes=arrow,
+                 create_options={"ctrl": False, "grp": True, "offset": False}, driver="child")
+    child_driver = child["names"][0]
+    assert (c.listRelatives(mesh, parent=True, fullPath=True) or [None])[0] == child_driver
+    c.select(clear=True)
+    oriented = c.joint(name="oriented_joint", position=(14, 0, 0))
+    c.setAttr(oriented + ".jointOrient", 12, -7, 23)
+    before_oriented = c.xform(oriented, q=True, ws=True, matrix=True)
+    c.select(oriented)
+    oriented_group = call("create", shapes=arrow,
+                          create_options={"ctrl": False, "grp": True, "offset": True}, driver="child")
+    assert c.getAttr(oriented + ".jointOrient")[0] == (0, 0, 0)
+    after_oriented = c.xform(oriented, q=True, ws=True, matrix=True)
+    assert all(abs(a - b) < 1e-6 for a, b in zip(after_oriented, before_oriented))
+    assert (c.listRelatives(oriented, parent=True, fullPath=True) or [None])[0] == oriented_group["names"][0]
+    checks.append("group_child_reparent")
+
     mesh = c.polyCube()[0]
     c.select(mesh+".vtx[0:2]")
     positions = [c.pointPosition(mesh+f".vtx[{i}]", world=True) for i in range(3)]
@@ -117,6 +179,7 @@ def run():
     c.setKeyframe(b+".testAttr", time=1, value=11)
     shape = core.Editor().shapes(b)[0]
     shape_id = c.ls(shape, uuid=True)
+    c.setAttr(shape + ".ihi", 2)
     call("replace", shapes=box)
     assert c.ls(b, uuid=True) == uid and c.ls(shape, uuid=True) == shape_id
     assert core.identical(read(), data.sized(box, data.radius(before)))
@@ -124,6 +187,8 @@ def run():
         assert c.getAttr(s+".lineWidth") == 3.5 and c.getAttr(s+".overrideColor") == 13
     assert c.keyframe(b+".testAttr", q=True, valueChange=True) == [11]
     restored(b, old)
+    assert [c.getAttr(s + ".ihi") for s in core.Editor().shapes(b)] == [2] + [0] * (len(box)-1)
+    checks.append("replace_keeps_existing_shape_channel_box_setting")
     checks.append("replace_multi_shape_keep_animation")
     c.select(a)
     clip = read()
@@ -252,4 +317,262 @@ def run():
     for n, old in zip((a,b), before):
         same(verts(n), old)
     checks.append("rollback")
+    _drivers(c, call, ring, checks)
     return dict(ok=True, checks=checks, presets=len(docs))
+
+
+def _drivers(c, call, ring, checks):
+    from maya.api import OpenMaya as om
+    from maya_actions import _controller_core as core
+
+    def world(node):
+        return core.Editor().path(node).inclusiveMatrix()
+
+    def expect(node, expected):
+        actual = world(node)
+        assert actual.isEquivalent(expected, 1e-6), (node, list(actual), list(expected))
+
+    def parent(node):
+        return (c.listRelatives(node, parent=True, fullPath=True) or [""])[0]
+
+    def create(mode, ctrl, grp=True, offset=True, fail=False):
+        return call("create", fail=fail, create_options=dict(ctrl=ctrl, grp=grp, offset=offset),
+                    driver=mode, **({"shapes": ring} if ctrl else {}))
+
+    def clean(node):
+        for attr in ("translate", "rotate", "scale"):
+            value = 1 if attr == "scale" else 0
+            assert all(abs(v-value) < 1e-6 for v in c.getAttr(node+"."+attr)[0]), (node, attr)
+
+    for mode in ("none", "prs", "parent_scale", "matrix", "child"):
+        for ctrl in (False, True):
+            c.file(new=True, force=True)
+            root = c.createNode("transform", name="original")
+            c.setAttr(root+".translate", 2, 7, -3)
+            c.setAttr(root+".rotate", 12, -16, 24)
+            mesh = c.polyCube(name="box", constructionHistory=False)[0]
+            curve = c.circle(name="path", constructionHistory=False)[0]
+            follicle = c.createNode("transform", name="hair")
+            c.createNode("follicle", parent=follicle, name="hairShape")
+            joint = c.createNode("joint", name="wrist_JnT")
+            c.setAttr(joint+".jointOrient", 20, -6, 33)
+            nodes = [mesh, curve, follicle, joint]
+            c.parent(nodes, root, relative=True)
+            for i, n in enumerate(nodes):
+                c.setAttr(n+".translate", 1+i, 2, -3)
+                c.setAttr(n+".rotate", 20, 5, 3+i)
+                c.setAttr(n+".scale", 1.2, 1.2, 1.2)
+            shapes = [c.listRelatives(n, shapes=True, fullPath=True)[0] for n in nodes[:3]]
+            c.select(shapes + [joint, mesh], replace=True)
+            selection = c.ls(selection=True, long=True)
+            before = [world(n) for n in nodes]
+            names = create(mode, ctrl)["names"]
+            assert len(names) == 4 and names == c.ls(sl=True, long=True), names
+            for n, name, old in zip(nodes, names, before):
+                base = (n if n != joint else "wrist") + "_ctrl" if ctrl else n
+                expected = "|" + base + "_offset|" + base + "_grp" + ("|" + base if ctrl else "")
+                assert name == expected, (name, expected)
+                assert bool(core.Editor().shapes(name)) == ctrl
+                clean(name)
+                if ctrl:
+                    clean(parent(name))
+                expect(n, old)
+                expect(name, old)
+                assert parent(n) == (name if mode == "child" else "|original"), n
+                if mode == "none":
+                    assert not c.listConnections(n, type="constraint")
+                if mode in ("prs", "parent_scale"):
+                    for attr, typ in (("tx", "point"), ("rx", "orient"), ("sx", "scale")):
+                        if mode == "parent_scale" and typ != "scale":
+                            typ = "parent"
+                        assert c.listConnections(n+"."+attr, s=True, d=False, type=typ+"Constraint"), (n, attr)
+                if mode == "matrix":
+                    assert c.listConnections(n+".offsetParentMatrix", s=True, d=False, type="multMatrix")
+            c.undo()
+            assert c.ls(sl=True, long=True) == selection
+            assert not any(c.objExists(name) for name in names)
+            for n, old in zip(nodes, before):
+                assert parent(n) == "|original"
+                expect(n, old)
+            assert c.getAttr(joint+".jointOrient")[0] != (0, 0, 0)
+            c.redo()
+            for n, name, old in zip(nodes, names, before):
+                expect(n, old)
+                c.setAttr(name+".translate", 2, -1, 3)
+                c.setAttr(name+".rotate", 17, 9, -24)
+                c.setAttr(name+".scale", 1.5, 1.5, 1.5)
+                expect(n, old if mode == "none" else world(name))
+            assert not c.cycleCheck(all=True, list=True)
+            checks.append(("ctrl_" if ctrl else "group_") + mode + "_mixed_shapes")
+
+    for mode in ("none", "prs", "parent_scale", "matrix", "child"):
+        c.file(new=True, force=True)
+        arm = c.joint(name="arm_joint", p=(2, -2, 5))
+        elbow = c.joint(name="elbow_jnt", p=(4, 1, 7))
+        hand = c.joint(name="hand_JNT", p=(7, 3, 8))
+        finger = c.joint(name="finger", p=(9, 2, 8))
+        c.select(elbow)
+        branch = c.joint(name="side_JOINT", p=(4, 7, 3))
+        c.setAttr(arm+".jointOrient", 12, 23, 34)
+        c.setAttr(elbow+".rotate", 13, -9, 21)
+        c.setAttr(hand+".jointOrient", 36, -5, 27)
+        nodes = [hand, branch, elbow, arm]
+        before = [world(n) for n in nodes + [finger]]
+        c.select(nodes)
+        names = create(mode, False, grp=False)["names"]
+        top = "|arm_joint_offset"
+        mid = top + "|elbow_jnt_offset"
+        assert names == [mid+"|hand_JNT_offset", mid+"|side_JOINT_offset", mid, top], names
+        assert not c.objExists("finger_offset")
+        for n, old in zip(nodes + [finger], before):
+            expect(n, old)
+        if mode == "child":
+            for n, name in zip(nodes, names):
+                clean(n)
+                assert parent(n) == name and c.getAttr(n+".jointOrient")[0] == (0, 0, 0)
+        else:
+            assert parent(hand) == "|arm_joint|elbow_jnt"
+        assert parent(finger).endswith("|hand_JNT")
+        c.undo()
+        assert not c.objExists(top) and parent(hand) == "|arm_joint|elbow_jnt"
+        assert c.isConnected(arm+".scale", elbow+".inverseScale")
+        for n, old in zip(nodes + [finger], before):
+            expect(n, old)
+        c.redo()
+        c.setAttr(top+".tx", 12)
+        for n, name, old in zip(nodes, names, before):
+            expect(n, old if mode == "none" else world(name))
+        assert not c.cycleCheck(all=True, list=True)
+        checks.append("reverse_branch_" + mode)
+
+    c.file(new=True, force=True)
+    c.currentUnit(linear="m")
+    root = c.createNode("transform", name="parent")
+    source = c.createNode("transform", parent=root, name="source")
+    c.setAttr(root+".r", 31, 12, -22)
+    c.setAttr(root+".s", 2, .7, 1.2)
+    c.setAttr(source+".rotatePivot", .02, -.07, .1)
+    c.setAttr(source+".t", .5, -.2, .3)
+    c.setAttr(source+".r", 17, 13, 27)
+    initial = list(om.MEulerRotation(.1, .3, -.5).asMatrix())
+    initial[12:15] = [21, -14, 9]
+    c.setAttr(source+".offsetParentMatrix", *initial, type="matrix")
+    old = world(source)
+    c.select(source)
+    name = create("matrix", True, grp=False, offset=False)["names"][0]
+    rest = world(name)
+    expect(source, old)
+    c.setAttr(root+".t", 7, 8, 9)
+    c.setAttr(name+".rx", 32)
+    c.setAttr(name+".ty", .123)
+    expect(source, old * rest.inverse() * world(name))
+    assert not c.cycleCheck(all=True, list=True)
+    c.currentUnit(linear="cm")
+    checks.append("matrix_static_offset_pivot_units_parent_motion")
+
+    c.file(new=True, force=True)
+    c.select(c.polyCube()[0])
+    from maya_bridge import server
+    patch = server.dispatch("follicle_patch", axis="Z")["data"]
+    hair = patch["follicle"]
+    shape = c.listRelatives(hair, shapes=True, fullPath=True)[0]
+    c.select(shape)
+    old = world(hair)
+    for mode in ("prs", "parent_scale", "child"):
+        create(mode, False, fail=True)
+        assert c.ls(sl=True, long=True) == [shape]
+        assert c.isConnected(shape+".outTranslate", hair+".translate")
+        assert c.isConnected(shape+".outRotate", hair+".rotate")
+    name = create("matrix", False)["names"][0]
+    rest = world(name)
+    c.setAttr(name+".ty", 7)
+    expect(hair, old * rest.inverse() * world(name))
+    assert c.isConnected(shape+".outTranslate", hair+".translate")
+    assert c.isConnected(shape+".outRotate", hair+".rotate")
+    assert not c.cycleCheck(all=True, list=True)
+    checks.append("live_follicle_matrix_preserves_connections")
+
+    c.file(new=True, force=True)
+    root = c.createNode("transform", name="root")
+    pair = [c.createNode("transform", name=n, parent=root) for n in ("A", "B")]
+    c.setAttr(pair[1]+".rz", lock=True)
+    c.select(pair)
+    c.flushUndo()
+    for mode in ("prs", "parent_scale", "child"):
+        warning = create(mode, True, fail=True)["warning"]
+        assert "锁定" in warning and "rotateZ" in warning, warning
+    create("none", False, grp=False, offset=False, fail=True)
+    create("invalid", True, fail=True)
+    assert c.undoInfo(q=True, undoQueueEmpty=True)
+    assert not c.objExists("A_ctrl")
+    c.setAttr(pair[1]+".rz", lock=False)
+    c.setKeyframe(pair[1], attribute="rx", time=1, value=5)
+    create("parent_scale", False, fail=True)
+    assert not c.objExists("A_grp")
+    assert c.keyframe(pair[1]+".rx", q=True, valueChange=True) == [5]
+    c.select(pair[0])
+    create("matrix", True)
+    c.select(pair[0])
+    create("matrix", True, fail=True)
+    assert not c.objExists("A01_ctrl")
+    c.select(clear=True)
+    create("matrix", False, fail=True)
+    checks.append("invalid_locked_keyed_existing_drivers_zero_write")
+
+    c.file(new=True, force=True)
+    c.namespace(add="rig")
+    nodes = [c.createNode("joint", name="rig:wrist"+suffix)
+             for suffix in ("_Jnt", "_joint", "_JOINT", "Jnt")]
+    c.select(nodes)
+    names = create("none", True, grp=False)["names"]
+    for i, name in enumerate(names):
+        base = "rig:wrist" + (f"{i:02d}" if i else "") + "_ctrl"
+        assert name == "|" + base + "_offset|" + base, name
+    c.select(nodes[0])
+    assert create("none", False)["names"] == ["|rig:wrist_Jnt_offset|rig:wrist_Jnt_grp"]
+    assert not c.listRelatives(nodes[0], parent=True)
+    checks.append("namespace_suffix_and_group_only_naming")
+
+    c.file(new=True, force=True)
+    root = c.joint(name="root_joint", p=(1, 2, 3))
+    tip = c.joint(name="tip_joint", p=(7, 5, 3))
+    c.setAttr(root+".jointOrient", 24, -5, 17)
+    c.select(root, tip)
+    before = [world(root), world(tip)]
+    original = core.Editor._apply_driver
+
+    def interrupted(self, record, mode):
+        original(self, record, mode)
+        if record.target.endswith("|root_joint"):
+            raise ValueError("test rollback")
+
+    core.Editor._apply_driver = interrupted
+    try:
+        assert create("child", False, fail=True)["warning"] == "test rollback"
+    finally:
+        core.Editor._apply_driver = original
+    assert c.ls(sl=True, long=True) == ["|root_joint", "|root_joint|tip_joint"]
+    assert not c.objExists("root_joint_offset") and not c.objExists("tip_joint_grp")
+    assert c.isConnected(root+".scale", tip+".inverseScale")
+    expect(root, before[0])
+    expect(tip, before[1])
+    checks.append("child_batch_failure_rollback")
+
+    c.setAttr(root+".scale", 2, 2, 2)
+    c.select(root)
+    before = [world(root), world(tip)]
+    warning = create("child", False, fail=True)["warning"]
+    assert "缩放补偿" in warning and not c.objExists("root_joint_grp")
+    expect(tip, before[1])
+    assert c.isConnected(root+".scale", tip+".inverseScale")
+    c.select(tip, root)
+    names = create("child", True)["names"]
+    assert names[0] == names[1]+"|tip_ctrl_offset|tip_ctrl_grp|tip_ctrl"
+    for n, old in zip((root, tip), before):
+        clean(n)
+        expect(n, old)
+    c.undo()
+    assert c.isConnected(root+".scale", tip+".inverseScale")
+    for n, old in zip((root, tip), before):
+        expect(n, old)
+    checks.append("scaled_joint_preserve_unselected_compensation")

@@ -8,6 +8,13 @@ from ui.plugin_widget import BasePluginWidget, set_role
 
 
 _WIDTH_TICKS = 10  # Integer QSlider positions per unit of Maya lineWidth.
+_DRIVERS = {
+    "无": ("none", "只创建所选层级，不驱动源物体"),
+    "t/r/s": ("prs", "分别约束位置、旋转和缩放"),
+    "p/s": ("parent_scale", "父子约束和缩放约束"),
+    "OPM": ("matrix", "通过偏移父对象矩阵（offsetParentMatrix）驱动源物体"),
+    "child": ("child", "将源物体设为驱动节点的子级，保持世界姿态并归零关节方向"),
+}
 
 
 class _Signals(QtCore.QObject):
@@ -42,6 +49,31 @@ class _Amount(W.QDoubleSpinBox):
 
     def textFromValue(self, value):
         return self.locale().toString(value, "f", 4).rstrip("0").rstrip(self.locale().decimalPoint())
+
+
+class _Swatch(W.QPushButton):
+    def __init__(self, index, rgb):
+        super().__init__()
+        self.color = QtGui.QColor.fromRgbF(*rgb)
+        self.setProperty("qzRole", "swatch")
+        self.setSizePolicy(W.QSizePolicy.Ignored, W.QSizePolicy.Fixed)
+        self.setFixedHeight(18)
+        self.setAccessibleName(f"Maya 索引色 {index}")
+
+    def paintEvent(self, event):
+        rect = QtCore.QRectF(self.rect())
+        with QtGui.QPainter(self) as painter:
+            painter.setRenderHint(QtGui.QPainter.Antialiasing)
+            painter.setBrush(self.color)
+            painter.setPen(QtCore.Qt.NoPen)
+            if not self.isEnabled():
+                painter.setOpacity(.35)
+            elif self.underMouse() or self.hasFocus() or self.isDown():
+                edge = QtCore.Qt.black if self.color.lightnessF() > .6 else QtCore.Qt.white
+                width = 2 if self.isDown() else 1
+                painter.setPen(QtGui.QPen(edge, width))
+                rect.adjust(width/2, width/2, -width/2, -width/2)
+            painter.drawRoundedRect(rect, 3, 3)
 
 
 def button(text, action):
@@ -115,10 +147,20 @@ class ControllerManager(W.QWidget, BasePluginWidget):
         self.form.setVerticalSpacing(7)
         layout.addLayout(self.form)
         self.radius = _Amount(1, " cm")
-        self.zero, self.soft = W.QCheckBox("创建零组"), W.QCheckBox("软选择半径")
-        self.zero.setChecked(True)
-        self.soft.toggled.connect(self.radius.setDisabled)
-        self.form.addRow("半径", row(self.radius, None, self.zero, self.soft, gap=8))
+        self.ctrl = W.QCheckBox("Ctrl")
+        self.grp = W.QCheckBox("Grp")
+        self.offset = W.QCheckBox("Offset")
+        self.ctrl.setChecked(True)
+        self.grp.setChecked(True)
+        self.ctrl.setToolTip("取消后使用最内层组作为驱动源，只有「child」会改变源物体的父级")
+        self.soft = W.QCheckBox("软选择半径")
+        self.ctrl.toggled.connect(self._creation_state)
+        self.soft.toggled.connect(self._creation_state)
+        self.form.addRow("半径", row(self.radius, None, self.soft, gap=8))
+        self.form.addRow("创建选项", row(self.ctrl, self.grp, self.offset, None, gap=12))
+        self.form.addRow("驱动选项", self._radios("driver", _DRIVERS, "无"))
+        for radio in self.groups["driver"].buttons():
+            radio.setToolTip(_DRIVERS[radio.text()][1])
         self.create_btn = button("创建", self.create)
         self.replace_btn = button("替换", self.replace)
         self.copy_btn = button("复制", self.copy)
@@ -165,15 +207,8 @@ class ControllerManager(W.QWidget, BasePluginWidget):
         colors.setSpacing(2)
         self.swatches = []
         for index, rgb in enumerate(library.data.PALETTE):
-            swatch = button("", lambda i=index: self.apply_color(dict(index=i)))
-            swatch.setSizePolicy(W.QSizePolicy.Ignored, W.QSizePolicy.Fixed)
-            swatch.setProperty("qzRole", "swatch")
-            swatch.setFixedHeight(18)
-            swatch.setAccessibleName(f"Maya 索引色 {index}")
-            tile = QtGui.QPixmap(13, 14)
-            tile.fill(QtGui.QColor.fromRgbF(*rgb))
-            swatch.setIcon(QtGui.QIcon(tile))
-            swatch.setIconSize(tile.size())
+            swatch = _Swatch(index, rgb)
+            swatch.clicked.connect(lambda checked=False, i=index: self.apply_color(dict(index=i)))
             colors.addWidget(swatch, index//16, index%16)
             self.swatches.append(swatch)
         self.form.addRow(palette)
@@ -254,13 +289,28 @@ class ControllerManager(W.QWidget, BasePluginWidget):
             yield "warn", data["warning"]
         elif self._callback is None:
             n = data.get("count", 0)
-            unit = "个形状" if self._label == "合并" else "个控制器"
+            unit = {"合并": "个形状", "创建组": "套组"}.get(self._label, "个控制器")
             yield "info", f"{self._label}完成，处理 {n} {unit}" if n else f"{self._label}没有变化"
 
+    def _creation_state(self):
+        self.soft.setEnabled(self.ctrl.isChecked())
+        self.radius.setEnabled(self.ctrl.isChecked() and not self.soft.isChecked())
+
     def create(self):
-        if self.gallery.key():
-            self.send("create", "创建", shapes=self.store.items[self.gallery.key()]["shapes"],
-                      zero=self.zero.isChecked(), soft=self.soft.isChecked(), radius=self.radius.value())
+        options = dict(ctrl=self.ctrl.isChecked(), grp=self.grp.isChecked(), offset=self.offset.isChecked())
+        if not any(options.values()):
+            self.note("请至少勾选 Ctrl、Grp 或 Offset 中的一项", "warn")
+            return
+        params = {}
+        if options["ctrl"]:
+            key = self.gallery.key()
+            if not key:
+                self.note("请选择控制器形状", "warn")
+                return
+            params.update(shapes=self.store.items[key]["shapes"], soft=self.soft.isChecked(),
+                          radius=self.radius.value())
+        self.send("create", "创建" if options["ctrl"] else "创建组", create_options=options,
+                  driver=_DRIVERS[self.choice("driver")][0], **params)
 
     def replace(self):
         if self.gallery.key():
